@@ -1,0 +1,2728 @@
+import { simRandom } from './simrandom.js';
+import { pool as slicePool } from './galacticslicer.js';
+import { db, typeHasProperty } from '../gamedata.js';
+import { diplomacy, setRelation } from './galacticrelation.js';
+import { activeLanguage } from '../language.js';
+import { changeController, surfaceReachable } from './galacticpolitics.js';
+import { planetFactionChange } from './galacticobliterate.js';
+import { StoryPlots } from './storyplots.js';
+import { StoryFlags } from './storyflags.js';
+import { fetchText, findFiles } from '../vfs.js';
+import { LuaVM, LuaRef, Multi, loadFengari, engineLacksMethod } from '../lua.js';
+import { GalacticNeutralizePopup } from './galacticpopup.js';
+import { NeutralizeShell } from './neutralizeshell.js';
+import { readBrain, Reason, typeParam, catParam } from './landbrain.js';
+import { level } from './galacticai.js';
+import { placeStartingForce, forceKind, replaceFirstFleet } from './galaxy.js';
+import { planetAllowsCompany } from './invasion.js';
+import { planetIncome, playerIncome, adjustCredits } from './galacticeconomy.js';
+import { groundLevel, raiseTech, engineRoll } from './galacticproduction.js';
+import { advisorHints } from './galacticlogdata.js';
+import { strategicStealth } from './galacticfog.js';
+import { battleStory, battleClassSummary, destroyStory, destroyBaseStory, conquerStory, scoringCall } from './galacticbattleevents.js';
+import { strategicPower } from './galacticforces.js';
+import { groundActivated } from './planetdestruction.js';
+import { orderMove, pullIn, findPath } from './fleets.js';
+import { scheduleHeroRespawn, forceHeroRespawn } from './galacticherorespawn.js';
+import { sabotageReward } from './galacticsabotage.js';
+import { galacticBounty, ownerCorruption } from './galacticbounty.js';
+import { blackMarketItems } from './blackmarket.js';
+import { startRemoval, clearSiphon } from './galacticcorruption.js';
+import { installPersistence, saveStory, restoreStory } from './galacticstorysave.js';
+import { playScriptMusic, startStrategicMusic } from './galacticmusic.js';
+import { galacticStoryReward } from './storyrewards.js';
+import { aidebug as D, who, group, nameOf } from '../aidebug.js';
+import { flashSpawned, tutorialFx } from './tutorialrewards.js';
+import { planetCreditValue, planetMaxStarbase, planetMaxGroundSlots } from './planetstats.js';
+import { generatedPlotSave, restoreGeneratedPlot } from './randomstory.js';
+
+const SIDE_LIVE = new Set([
+  'Find_Player',
+  '_ScriptExit',
+  'GetThreadID',
+  'Set_Reward_Parameter',
+  'Set_Event_Parameter',
+  'Set_Reward_Type',
+  'Set_Dialog',
+  'Set_Story_Dialog'
+]);
+
+const key = s =>
+  String(s || '')
+    .replace(/\\/g, '/')
+    .toUpperCase();
+const moduleKey = s =>
+  key(s)
+    .replace(/\.LUA$/i, '')
+    .replace(/\./g, '/');
+const yes = s => /^(true|yes|1)$/i.test(String(s));
+const WARM_PASSES = 600;
+const scriptNames = new WeakMap();
+const objectScriptName = type => {
+  if (!type?.str) return undefined;
+  let name = scriptNames.get(type);
+  if (name === undefined) {
+    name = type.str('Lua_Script')?.trim() || '';
+    scriptNames.set(type, name);
+  }
+  return name;
+};
+const memberNameLists = new WeakMap();
+const memberNames = holder => {
+  let names = memberNameLists.get(holder);
+  if (!names) {
+    names = [...holder.list('Company_Units'), ...holder.list('Squadron_Units')];
+    names.scripted = names.some(name => objectScriptName(db.type(name)));
+    memberNameLists.set(holder, names);
+  }
+  return names;
+};
+const split = s =>
+  String(s || '')
+    .split(',')
+    .map(s => s.trim())
+    .filter(Boolean);
+
+const addTypes = (out, u, depth = 0) => {
+  const add = type => {
+    if (!type || out.has(key(type.name))) return;
+    out.add(key(type.name));
+    if (depth < 8)
+      for (const n of [...type.list('Company_Units'), ...type.list('Squadron_Units')]) {
+        const member = db.type(n);
+        if (member) addTypes(out, { type: member }, depth + 1);
+      }
+  };
+  add(u.type);
+  add(u.carries);
+};
+const runsInGalaxy = src => /["']Galactic["']/.test(src) || !/Get_Game_Mode\s*\(\s*\)\s*~=\s*["'](Space|Land)["']/.test(src);
+
+export class GalacticStoryHost extends StoryPlots {
+  static async create(game, { warm = true } = {}) {
+    const restoring = !!game.setup?.restore;
+    const files = await findFiles('SCRIPTS\\\\.*\\.LUA$').catch(() => []);
+    if (!files.length && !restoring) return null;
+    const host = new GalacticStoryHost(game, await loadFengari(), files);
+    game.story = host;
+    if (restoring) {
+      host.brain = await readBrain(['BasicGalacticEquations'], [], []);
+      const saved = game.galaxy.storyLuaSaved;
+      if (saved) {
+        try {
+          await restoreStory(host, saved);
+          await host.fetchSources();
+          return host;
+        } catch (error) {
+          console.error(error);
+          host.errors.set('Story restore', String(error.message || error));
+          for (const inst of host.instances) host.drop(inst);
+          host.instances.length = 0;
+          host.plots.clear();
+          host.plotHash = null;
+          host.eventTypes.clear();
+          host.timedEvents.clear();
+          host.storyScripts.clear();
+          host.scoring = undefined;
+        }
+      }
+      await host.restoreCombatEvents(game.galaxy.storySaved || []);
+      host.suspended = true;
+      host.errors.set('Tactical return', 'The story scripts were not saved with this game: they stay stopped');
+      if (files.length) game.message?.('The story scripts could not be saved with this game, so the story stays stopped.');
+      return host;
+    }
+    await host.initialize(warm);
+    return host;
+  }
+
+  constructor(game, fengari, files) {
+    super();
+    this.game = game;
+    this.index = new Map();
+    this.prefetchModules = new Map();
+    this.moduleAliases = new Map();
+    this.sources = new Map();
+    this.pending = new Map();
+    this.sourceQueue = [];
+    this.activeSources = 0;
+    this.instances = [];
+    this.plots = new Map();
+    this.storyScripts = new Map();
+    this.eventTypes = new Map();
+    this.timedEvents = new Set();
+    this.values = new Map();
+    this.aiFlags = new Map();
+    this.types = new WeakMap();
+    this.players = new Map();
+    this.planets = new WeakMap();
+    this.errors = new Map();
+    this.missing = new Map();
+    this.reasonCache = new Map();
+    this.parameterCache = new WeakMap();
+    this.objectCache = null;
+    this.current = null;
+    this.running = false;
+    this.disposed = false;
+    this.suspended = false;
+    this.time = 0;
+    this.serviceTime = 0;
+    this.lastLogicTick = -1;
+    this.resetDepth = 0;
+    this.loadRequest = null;
+    this.storyGoals = [];
+    this.storyGoalId = 0;
+    this.created = [];
+    this.objectWrappers = new WeakMap();
+    this.objectScripts = new Map();
+    game.galaxy.storySnapshot = () => this.combatSnapshot();
+    this.flags = new StoryFlags(game.galaxy.storyFlagsSaved);
+    game.galaxy.storyFlagSnapshot = () => this.flags.snapshot();
+    game.galaxy.storyLuaSnapshot = () => {
+      try {
+        const saved = saveStory(this);
+        if (saved.lua.dropped) {
+          const note = saved.lua.dropped.length + ' value(s) saved as nil: ' + saved.lua.dropped.slice(0, 3).join('; ');
+          console.warn('Story save: ' + note);
+          this.errors.set('Story save', note);
+        }
+        return saved;
+      } catch (error) {
+        console.warn('The story could not be saved: ' + error.message);
+        this.saveError = error.message;
+        return null;
+      }
+    };
+    this.popup = game.neutralizePopup ||= NeutralizeShell.available(game) ? new NeutralizeShell(game) : new GalacticNeutralizePopup(game);
+    for (const path of files.slice().sort((a, b) => Number(!/\\LIBRARY\\/i.test(a)) - Number(!/\\LIBRARY\\/i.test(b)))) {
+      const parts = key(path)
+        .replace(/^.*?\/SCRIPTS\//, '')
+        .replace(/\.LUA$/, '')
+        .split('/');
+      for (let i = 0; i < parts.length; i++) {
+        const n = parts.slice(i).join('/');
+        if (!this.index.has(n)) this.index.set(n, path);
+        const aliases = this.moduleAliases.get(n) || [];
+        aliases.push(parts.join('/'));
+        this.moduleAliases.set(n, aliases);
+      }
+      if (parts.at(-1) === 'INIT')
+        for (let i = 0; i < parts.length - 1; i++) {
+          const alias = parts.slice(i, -1).join('/'),
+            modules = this.prefetchModules.get(alias) || [];
+          modules.push(parts.join('/'));
+          this.prefetchModules.set(alias, modules);
+        }
+    }
+    this.vm = new LuaVM(fengari, { source: n => this.source(n) });
+    this.vm.traceHost = () => ({ inst: this.current, t: this.game.galaxy ? this.game.galaxy.time : NaN, mode: 'G' });
+    this.vm.pairsLua50();
+    this.globals();
+    installPersistence(this);
+  }
+
+  async fetchSources() {
+    for (const inst of this.instances) if (inst.state !== 'over') this.source(inst.key);
+    for (const inst of this.objectScripts?.values() || []) if (inst && inst.state !== 'over') this.source(inst.key);
+    for (const [record] of this.objectScriptHolders()) this.source(moduleKey(objectScriptName(record.type)));
+    while (this.pending.size) await Promise.all([...this.pending.values()]);
+  }
+
+  async initialize(warm = true) {
+    this.brain = await readBrain(['BasicGalacticEquations'], [], []);
+    const override = this.game.setup?.startingTechLevel;
+    if (Number.isInteger(override) && override >= 0 && override < 6)
+      for (const player of this.game.galaxy.players) player.tech = Math.max(0, Math.min(player.maxTech, override));
+    const campaign = this.game.galaxy.campaign;
+    const entries = campaign.list('Story_Name').slice();
+    if (this.game.setup?.net && this.game.setup.singlePlayerCampaign && this.game.data) {
+      const set = key(campaign.str('Campaign_Set')),
+        variants = [...this.game.data.campaigns.values()].filter(c => key(c.str('Campaign_Set')) === set);
+      for (const faction of this.game.galaxy.humans || []) {
+        const own = variants.find(c => key(c.str('Starting_Active_Player')) === faction);
+        if (!own || own === campaign) continue;
+        const theirs = own.list('Story_Name'),
+          at = theirs.findIndex((v, i) => i % 2 === 0 && key(v) === faction);
+        if (at < 0 || !theirs[at + 1]) continue;
+        const here = entries.findIndex((v, i) => i % 2 === 0 && key(v) === faction);
+        if (here >= 0) entries[here + 1] = theirs[at + 1];
+        else entries.push(theirs[at], theirs[at + 1]);
+      }
+    }
+    for (let i = 0; i + 1 < entries.length; i += 2) await this.readPlot(entries[i + 1], '', entries[i]);
+    for (const faction of ['Rebel', 'Empire', 'Underworld']) {
+      const plot = campaign.str(faction + '_Story_Name');
+      if (plot) await this.readPlot(plot, '', faction);
+    }
+    if (this.index.has('GAMESCORING')) this.scoring = this.addScript('GameScoring', true);
+    if (this.scoring) {
+      this.scoring.initialCallbacks = [['Game_Mode_Starting_Event', ['Galactic', key(campaign.name)]]];
+      await this.warmInstance(this.scoring);
+    }
+    for (const plot of this.plots.values()) this.startPlot(plot);
+    if (!this.game.setup?.restore) this.techPending = true;
+    if (warm) await this.warm();
+    else this.unwarmed = true;
+  }
+
+  startPlot(plot) {
+    for (const p of [plot, ...[...this.plots.values()].filter(q => q.parent === plot)])
+      if (p?.scriptName && !p.instance) {
+        const inst = (p.instance = this.addScript(p.scriptName));
+        inst.plot = p;
+        this.storyScripts.set(p, inst);
+        for (const side of this.copySides(p)) this.linkCopy(inst, this.addScript(p.scriptName), side);
+      }
+  }
+
+  copySides(plot) {
+    const game = this.game;
+    if (!game.setup?.net || !game.storyLocal || !game.isHuman) return [];
+    if (plot.owner && game.isHuman(plot.owner)) return [];
+    const main = key(game.storyLocal(plot.owner));
+    return [...new Set((game.galaxy.humans || []).map(key))].filter(side => side && side !== main && game.isHuman(side));
+  }
+
+  linkCopy(main, copy, side) {
+    copy.plot = main.plot;
+    copy.side = side;
+    copy.main = main;
+    copy.ledger = new Map();
+    copy.randoms = [];
+    (main.copies ||= []).push(copy);
+    this.vm.callHook = this.sideHook ||= (name, obj, args, f) => this.sideCall(name, obj, args, f);
+    this.vm.randomHook = this.randomSideHook ||= () => this.sideRandom();
+  }
+
+  sideCall(name, obj, args, f) {
+    const inst = this.current;
+    if (!inst || SIDE_LIVE.has(name)) return f(...args);
+    if (inst.side) return this.copyCall(inst, name, obj, args, f);
+    if (!inst.copies?.length || this.sideContext) return f(...args);
+    const sig = this.callSig(name, obj, args);
+    if (sig === null) return f(...args);
+    const entry = { sig, t: this.serviceTime, displays: [], out: undefined },
+      was = this.recording;
+    this.recording = entry;
+    try {
+      entry.out = f(...args);
+    } finally {
+      this.recording = was;
+    }
+    for (const copy of inst.copies) {
+      if (copy.state === 'over') continue;
+      const list = copy.ledger.get(sig);
+      if (list) list.push(entry);
+      else copy.ledger.set(sig, [entry]);
+    }
+    return entry.out;
+  }
+
+  copyCall(inst, name, obj, args, f) {
+    const sig = this.sideContext ? null : this.callSig(name, obj, args),
+      list = sig === null ? null : inst.ledger.get(sig);
+    if (list?.length) {
+      const entry = list.shift();
+      if (!list.length) inst.ledger.delete(sig);
+      if (entry.displays.length && key(inst.side) === key(this.game.me)) for (const show of entry.displays) show();
+      for (const dialog of entry.dialogs || []) this.replayDialog(dialog, inst.side);
+      return entry.out;
+    }
+    const was = this.sideContext;
+    this.sideContext = inst.side;
+    try {
+      return f(...args);
+    } finally {
+      this.sideContext = was;
+    }
+  }
+
+  sideRandom() {
+    const inst = this.current;
+    if (inst?.side && !this.sideContext && inst.randoms.length) return inst.randoms.shift();
+    const r = simRandom();
+    if (inst && !inst.side && inst.copies?.length && !this.sideContext)
+      for (const copy of inst.copies) if (copy.state !== 'over') copy.randoms.push(r);
+    return r;
+  }
+
+  pruneLedger(inst) {
+    const old = this.serviceTime - 1;
+    for (const [sig, list] of inst.ledger) {
+      while (list.length && list[0].t < old) list.shift();
+      if (!list.length) inst.ledger.delete(sig);
+    }
+    if (inst.randoms.length > 256) inst.randoms.splice(0, inst.randoms.length - 256);
+  }
+
+  callSig(name, obj, args) {
+    let s = name + '|' + this.sigOf(obj);
+    for (const a of args) {
+      const v = this.sigOf(a);
+      if (v === null) return null;
+      s += '|' + v;
+    }
+    if (name === 'Story_Event') s += '|' + this.listenerState(args[0]);
+    return s;
+  }
+
+  sigOf(v, depth = 0) {
+    if (v === undefined || v === null) return '~';
+    const t = typeof v;
+    if (t === 'string') return JSON.stringify(v);
+    if (t === 'number' || t === 'boolean') return String(v);
+    if (t === 'function' || v instanceof LuaRef) return null;
+    if (v.__wrap) {
+      const ids = (this.sigIds ||= new WeakMap());
+      let id = ids.get(v);
+      if (!id) ids.set(v, (id = this.sigSeq = (this.sigSeq || 0) + 1));
+      return '#' + id;
+    }
+    if (depth > 4) return '?';
+    const parts = [];
+    for (const k of Array.isArray(v) ? v.keys() : Object.keys(v).sort()) {
+      const x = this.sigOf(v[k], depth + 1);
+      if (x === null) return null;
+      parts.push(k + ':' + x);
+    }
+    return '{' + parts.join(',') + '}';
+  }
+
+  listenerState(name) {
+    const want = key(name),
+      out = [];
+    for (const e of this.eventTypes.get('STORY_AI_NOTIFICATION') || [])
+      if (e.params.some(x => key(x) === want)) out.push(JSON.stringify([e.reward, e.rewards]));
+    return out.join(';');
+  }
+
+  hasSide(side) {
+    return this.instances.some(inst => inst.side === side && inst.state !== 'over');
+  }
+
+  asSide(side, fn) {
+    if (!side || !this.instances.some(inst => inst.side)) return fn();
+    const was = this.sideContext;
+    this.sideContext = side;
+    try {
+      return fn();
+    } finally {
+      this.sideContext = was;
+    }
+  }
+
+  present(show) {
+    if (this.heard()) show();
+    if (this.recording && !this.sideContext) this.recording.displays.push(show);
+  }
+
+  addScript(name, scoring = false) {
+    const inst = {
+      name,
+      key: moduleKey(name),
+      scoring,
+      state: 'new',
+      env: null,
+      thread: null,
+      events: [],
+      tags: [],
+      history: [],
+      values: new Map(),
+      threads: [],
+      next: 0,
+      exit: false,
+      initialized: false,
+      starts: 0,
+      needs: []
+    };
+    this.instances.push(inst);
+    this.source(inst.key);
+    return inst;
+  }
+
+  source(name) {
+    const requested = moduleKey(name),
+      path = this.index.get(requested);
+    const n = path ? moduleKey(key(path).replace(/^.*?\/SCRIPTS\//, '')) : requested;
+    if (this.sources.has(n)) return this.sources.get(n);
+    if (!path) {
+      this.sources.set(n, null);
+      return null;
+    }
+    if (!this.pending.has(n)) {
+      const p = this.fetchSource(path.replace(/\\/g, '/'))
+        .catch(error => {
+          this.errors.set('Lua source: ' + path, String(error.message || error));
+          return null;
+        })
+        .then(src => {
+          if (src === null && !this.errors.has('Lua source: ' + path))
+            this.errors.set('Lua source: ' + path, 'Indexed Lua source was not readable');
+          this.sources.set(n, src);
+          this.pending.delete(n);
+          if (this.disposed) return;
+          for (const m of (src || '').matchAll(/require\s*\(?\s*["']([^"']+)["']/g)) this.source(m[1]);
+          for (const m of (src || '').matchAll(/ModContentLoader\.get\s*\(\s*["']([^"']+)["']/g)) {
+            const suffix = '/' + moduleKey(m[1]);
+            for (const name of this.index.keys()) if (name.endsWith(suffix)) this.source(name);
+          }
+          for (const m of (src || '').matchAll(/["']([^"'\r\n]+)["']/g)) {
+            const name = moduleKey(m[1]);
+            for (const candidate of this.moduleAliases.get(name) || []) this.source(candidate);
+            for (const candidate of this.prefetchModules.get(name) || []) this.source(candidate);
+            if (/[/_]$/.test(name))
+              for (const [alias, candidates] of this.moduleAliases)
+                if (alias.startsWith(name)) for (const candidate of candidates) this.source(candidate);
+          }
+          for (const m of (src || '').matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)\s*=/g))
+            for (const candidate of this.moduleAliases.get(moduleKey(m[1])) || []) this.source(candidate);
+        });
+      this.pending.set(n, p);
+    }
+    return undefined;
+  }
+
+  fetchSource(path) {
+    return new Promise((resolve, reject) => {
+      this.sourceQueue.push({ path, resolve, reject });
+      this.drainSources();
+    });
+  }
+  drainSources() {
+    while (this.activeSources < 8 && this.sourceQueue.length) {
+      const job = this.sourceQueue.shift();
+      this.activeSources++;
+      fetchText(job.path)
+        .then(job.resolve, job.reject)
+        .finally(() => {
+          this.activeSources--;
+          this.drainSources();
+        });
+    }
+  }
+
+  clickFaction(name) {
+    const want = key(name);
+    for (const e of this.eventTypes.get('STORY_CLICK_GUI') || []) {
+      if (
+        !String(e.params[0] || '')
+          .split(',')
+          .some(n => key(n.trim()) === want)
+      )
+        continue;
+      const inst = this.storyScripts.get(e.plot) || e.plot?.instance,
+        src = (inst && this.sources.get(moduleKey(inst.key))) || (inst && this.source(inst.key));
+      if (typeof src !== 'string') continue;
+      const esc = s => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const handler = src.match(new RegExp('\\b' + esc(e.name) + '\\s*=\\s*([A-Za-z_]\\w*)'));
+      if (!handler) continue;
+      const at = src.search(new RegExp('function\\s+' + esc(handler[1]) + '\\s*\\('));
+      if (at < 0) continue;
+      const end = src.indexOf('\nfunction ', at + 1),
+        body = src.slice(at, end < 0 ? undefined : end);
+      for (const m of body.matchAll(/\b[A-Za-z_]\w*\s*=\s*(?:[\w.:]+\s*\(\s*)?"([A-Za-z0-9_]+)"/g)) {
+        const f = db.faction(m[1]);
+        if (f) return f.name;
+      }
+    }
+    return null;
+  }
+
+  heard() {
+    const owner = this.sideContext || this.current?.side || (this.firingPlot?.owner ?? this.current?.plot?.owner);
+    return this.game.storyAudience ? this.game.storyAudience(owner) : true;
+  }
+  speechQueued(name) {
+    if (this.game.setup?.net) (this.speechDone ||= []).push(name);
+    else {
+      // lines still playing are saved, so STORY_SPEECH_DONE still comes after a load or a battle
+      const list = (this.speaking ||= []);
+      list.push(name);
+      if (list.length > 16) list.shift();
+    }
+  }
+  speechFinished(name) {
+    const i = this.speaking ? this.speaking.findIndex(n => key(n) === key(name)) : -1;
+    if (i >= 0) this.speaking.splice(i, 1);
+  }
+
+  absent(kind) {
+    return name =>
+      /^[A-Z]/.test(name) && !engineLacksMethod(kind, name) ? (...args) => this.unsupported(kind + '.' + name, args) : undefined;
+  }
+  unsupported(name) {
+    this.missing.set(name, (this.missing.get(name) || 0) + 1);
+  }
+
+  globals() {
+    const vm = this.vm,
+      game = this.game,
+      self = this;
+    for (const n of ['_ScriptMessage', '_OuputDebug', '_MessagePopup']) vm.global(n, () => {});
+    vm.global('DumpCallStack', () => '');
+    vm.global('GetThreadID', () => this.current?.running?.id || 0);
+    vm.global('_ScriptExit', () => {
+      if (this.current) this.current.exit = true;
+    });
+    vm.global('Get_Game_Mode', () =>
+      game.modeSuspended && game.linkedMission && !game.linkedMission.popped
+        ? game.linkedMission.request.mode === 'space'
+          ? 'Space'
+          : 'Land'
+        : 'Galactic'
+    );
+    vm.global('Is_Multiplayer_Mode', () => !!game.setup?.net);
+    vm.global(
+      'WeightedTypeList',
+      (this.weightedTypes = {
+        __wrap: true,
+        __name: 'WeightedTypeList',
+        Create: () => {
+          const types = [],
+            add = (name, weight) => {
+              const t = name?.__type || db.type(String(name));
+              if (t) types.push([t, +weight || 0]);
+            };
+          return {
+            __wrap: true,
+            __name: 'WeightedTypeList',
+            __weighted: types,
+            Is_Valid: () => true,
+            Add_Type: add,
+            Parse: (names, weights) => {
+              if (Array.isArray(names)) names.forEach((n, i) => add(n, Array.isArray(weights) ? weights[i] : weights));
+              else {
+                const parts = String(names || '')
+                  .split(',')
+                  .map(x => x.trim());
+                if (Array.isArray(weights)) parts.forEach((n, i) => add(n, weights[i]));
+                else for (let i = 0; i + 1 < parts.length; i += 2) add(parts[i], parts[i + 1]);
+              }
+            },
+            Get_Count: () => types.length,
+            Get_Weight: name => types.find(([t]) => t === (name?.__type || db.type(String(name))))?.[1] || 0,
+            Get_Type_At: i => (types[+i - 1] ? self.type(types[+i - 1][0]) : undefined),
+            __missing: this.absent('WeightedTypeList')
+          };
+        },
+        __missing: this.absent('WeightedTypeList')
+      })
+    );
+    vm.global('Is_Campaign_Game', () => true);
+    vm.global('Enable_AI_Fleet_Pathfinders', on => {
+      if (game.galaxy) game.galaxy.aiPathfinders = !!on;
+    });
+    vm.global(
+      'DiscreteDistribution',
+      (this.distributions = {
+        __wrap: true,
+        __name: 'DiscreteDistribution',
+        __missing: this.absent('DiscreteDistribution'),
+        Create: () => {
+          const items = [];
+          return {
+            __wrap: true,
+            __name: 'DiscreteDistribution',
+            __dist: items,
+            Is_Valid: () => true,
+            __missing: this.absent('DiscreteDistribution'),
+            Insert: (value, weight) => {
+              items.push([value, Math.max(0, +weight || 0)]);
+            },
+            Sample: () => {
+              let sum = 0;
+              for (const [, x] of items) sum += x;
+              let r = simRandom() * sum;
+              for (const [v, x] of items) {
+                r -= x;
+                if (r <= 0) return v;
+              }
+              return items.length ? items[items.length - 1][0] : undefined;
+            }
+          };
+        }
+      })
+    );
+    vm.global('StringCompare', (a, b) => key(a) === key(b));
+    vm.global('GetCurrentTime', {
+      __wrap: true,
+      __name: 'GetCurrentTime',
+      __call: () => Math.fround(Math.fround(Math.floor(this.time * 30 + 1e-6)) * Math.fround(1 / 30)),
+      Frame: () => Math.fround(Math.fround(Math.floor(this.time * 30 + 1e-6)) * Math.fround(1 / 30)),
+      Galactic_Time: () => Math.fround(Math.fround(Math.floor(this.time * 30 + 1e-6)) * Math.fround(1 / 30))
+    });
+    vm.global('GlobalValue', {
+      __wrap: true,
+      __name: 'GlobalValue',
+      Get: k => this.values.get(String(k)),
+      Set: (k, v) => {
+        if (v == null) this.values.delete(String(k));
+        else this.values.set(String(k), v);
+      }
+    });
+    vm.global('GameRandom', {
+      __wrap: true,
+      __name: 'GameRandom',
+      __call: (a, b) => Math.floor(a + simRandom() * (b - a + 1)),
+      Free_Random: (a, b) => Math.floor(a + simRandom() * (b - a + 1)),
+      Get_Float: (a = 0, b = 1) => a + simRandom() * (b - a)
+    });
+    vm.global('Find_Object_Type', name => this.type(db.type(String(name || ''))));
+    vm.global('Find_Player', name =>
+      this.player(
+        key(name) === 'LOCAL'
+          ? this.current?.side || (game.storyLocal ? game.storyLocal(this.current?.plot?.owner) : game.me || game.galaxy.active)
+          : name
+      )
+    );
+    const findPlanet = name => game.galaxy.planets.find(p => key(p.name) === key(name));
+    vm.global('FindTarget', {
+      __wrap: true,
+      __name: 'FindTarget',
+      __call: (owner, equation, flags, probability, range) =>
+        game.ai?.findTarget(owner?.__faction, equation, flags, probability, null, null, range),
+      Reachable_Target: (owner, equation, flags, reach, probability, target, range) =>
+        game.ai?.findTarget(owner?.__faction, equation, flags, probability, target?.__planet || target?.__object?.planet, reach, range)
+    });
+    vm.global('FindPlanet', {
+      __wrap: true,
+      __name: 'FindPlanet',
+      __call: name => this.planet(findPlanet(name)),
+      Get_All_Planets: () => game.galaxy.planets.filter(p => !p.background).map(p => this.planet(p))
+    });
+    vm.global('Get_Story_Plot', name => this.plotWrapper(name));
+    vm.global('Story_Event', name => this.signal('STORY_AI_NOTIFICATION', name));
+    // What a script shows in answer to one player's click (a menu opening, a label, a highlight) is drawn on that
+    // player's screen only. Enabling a button stays shared: it decides whether a click is carried out at all.
+    const view =
+      f =>
+      (...args) =>
+        game.scriptUI?.elsewhere?.() ? undefined : f(...args);
+    vm.global(
+      'GUI_Component_Visibility',
+      view((name, on) => game.scriptUI?.visibility(String(name), on !== false && on !== 0))
+    );
+    vm.global('GUI_Component_Enable', (name, on) => game.scriptUI?.enable(String(name), on !== false && on !== 0));
+    vm.global(
+      'GUI_Component_Text',
+      view((name, text) => game.scriptUI?.text(String(name), String(text ?? '')))
+    );
+    vm.global(
+      'GUI_Component_Color',
+      view((name, r, g, b, a) => game.scriptUI?.color(String(name), r, g, b, a))
+    );
+    vm.global(
+      'GUI_Text_Color',
+      view((name, r, g, b, a) => game.scriptUI?.textColor(String(name), r, g, b, a))
+    );
+    vm.global(
+      'GUI_Component_Blink',
+      view((name, on) => game.scriptUI?.blink(String(name), !!on))
+    );
+    vm.global(
+      'GUI_Component_Flash',
+      view((name, perpetual, duration, count) => {
+        if (/^b_story_arc/i.test(String(name)) && !game.scriptUI?.elements?.(String(name)).length) game.storyButtonFlash?.(true);
+        else game.scriptUI?.flash(String(name), !!perpetual, +duration || 0, +count || 0);
+      })
+    );
+    vm.global(
+      'GUI_Component_Stop_Flash',
+      view(name => {
+        if (/^b_story_arc/i.test(String(name))) game.storyButtonFlash?.(false);
+        game.scriptUI?.stopFlash(String(name));
+      })
+    );
+    vm.global(
+      'GUI_Component_Play_Anim',
+      view((name, anim, at, loop) => game.scriptUI?.play(String(name), 0, !!loop))
+    );
+    vm.global(
+      'GUI_Component_Stop_Anim',
+      view(name => game.scriptUI?.stopAnim(String(name)))
+    );
+    vm.global(
+      'GUI_Button_Icon',
+      view((name, icon, ...args) => game.scriptUI?.icon(String(name), String(icon), ...args))
+    );
+    vm.global('Check_Story_Flag', (player, name, target, clear) => {
+      const flags = this.aiFlags.get(key(player?.__faction)),
+        id = key(name) + '|' + key(target?.__planet?.name || target?.__object?.type.name);
+      const result = !!flags?.has(id);
+      if (result && clear) flags.delete(id);
+      return result;
+    });
+    vm.global('Create_Position', (x, y, z = 0) => this.position(x, y, z));
+    vm.global('Add_Radar_Blip', planet => {
+      if (planet?.__planet) game.radar?.flash(planet.__planet.index, true, -1);
+    });
+    vm.global('Remove_Radar_Blip', planet => {
+      if (planet?.__planet) game.radar?.flash(planet.__planet.index, false);
+    });
+    vm.global('Lock_Controls', on => {
+      game.controlsLocked = on !== false && on !== 0;
+    });
+    vm.global('GetNextStarbaseType', planet => this.nextBase(planet?.__planet, true));
+    vm.global('GetNextGroundbaseType', planet => this.nextBase(planet?.__planet, false));
+    vm.global('WaitForGroundbase', (planet, level) => {
+      const p = planet?.__planet,
+        want = Math.max(0, Math.min(5, +level || 0)),
+        done = () => !!p && groundLevel(p, p.owner) >= want;
+      return { __wrap: true, __name: 'BlockingStatus', Is_Valid: () => true, IsFinished: done, Result: done };
+    });
+    vm.global('WaitForStarbase', (planet, level) => {
+      const p = planet?.__planet,
+        want = Math.max(0, Math.min(5, +level || 0)),
+        done = () => !!p && (p.spaceLevel || 0) >= want && (want > 0 || !!p.station);
+      return { __wrap: true, __name: 'BlockingStatus', Is_Valid: () => true, IsFinished: done, Result: done };
+    });
+    vm.global('Find_Path', (player, from, to) => {
+      const a = from?.__planet,
+        b = to?.__planet;
+      if (!a || !b) return undefined;
+      const path = findPath(game.galaxy, a.index, b.index);
+      return path ? [a, ...path.map(i => game.galaxy.planets[i])].map(p => this.planet(p)) : [];
+    });
+    vm.global('Add_Planet_Highlight', (planet, id) => {
+      const p = planet?.__planet,
+        scene = game.scene || game.renderer?.scene;
+      if (p && scene)
+        tutorialFx(game).highlight('planet:' + String(id), true, { scene, position: { x: p.pos[0], y: p.pos[1], z: p.pos[2] || 0 } });
+    });
+    vm.global('Remove_Planet_Highlight', id => tutorialFx(game).highlight('planet:' + String(id), false));
+    vm.global('Game_Message', name => game.message?.(db.t(String(name))));
+    vm.global('Play_Music', name => {
+      playScriptMusic(game, name);
+    });
+    vm.global('Stop_All_Music', () => {
+      game.audio?.stopMusic?.();
+    });
+    vm.global('Cancel_Fast_Forward', () => {
+      game.setFastForward?.(false);
+    });
+    vm.global('Add_Objective', (id, flag) => {
+      if (typeof id !== 'string' || typeof flag !== 'boolean') throw new Error('Add_Objective -- expected a text id and a boolean');
+      this.objectives.add(id, flag);
+    });
+    vm.global('Resume_Mode_Based_Music', () => {
+      startStrategicMusic(game, true);
+    });
+    vm.global('Remove_All_Text', () => game.removeScreenText?.());
+    vm.global('Stop_All_Speech', () => game.audio?.speech?.stopActive());
+    vm.global('Suspend_AI', on => {
+      game.suspendAI = on !== false && on !== 0;
+    });
+    vm.global('Find_First_Object', name => {
+      const p = findPlanet(name),
+        n = key(name?.__type?.name || name);
+      return p ? this.planet(p) : this.object(this.objectIndex().byType.get(n)?.[0]);
+    });
+    vm.global('Find_All_Objects_Of_Type', (name, category) => {
+      if (name?.__faction)
+        return (this.objectIndex().byOwner.get(key(name.__faction)) || [])
+          .filter(o => !category || o.type.categories().has(key(category)))
+          .map(o => this.object(o));
+      const n = key(name?.__type?.name || name);
+      return game.galaxy.planets
+        .filter(p => key(p.name) === n)
+        .map(p => this.planet(p))
+        .concat((this.objectIndex().byType.get(n) || []).map(o => this.object(o)));
+    });
+    vm.global('Spawn_Unit', (type, where, owner) => {
+      const object = this.spawn(type, where, owner);
+      return object ? [this.object(object)] : undefined;
+    });
+    vm.global('Create_Generic_Object', (type, where, owner) => this.createGeneric(type, where, owner));
+    vm.global('Assemble_Fleet', list => this.fleet(list));
+    vm.global('EvaluatePerception', (name, owner, location) => {
+      const p = location?.__planet || location?.__object?.planet;
+      if (key(name) === 'ENEMY_PRESENT')
+        return p ? (this.objects().some(o => o.planet === p && this.player(o.owner)?.Is_Enemy(owner)) ? 1 : 0) : 0;
+      if (game.ai?.plans.ready && game.ai.shared?.eq.has(key(name))) return game.ai.evaluate(name, owner?.__faction, p);
+      if (!this.brain?.eq.has(key(name))) return self.unsupported('EvaluatePerception:' + name);
+      const ownerKey = key(owner?.__faction);
+      let reason = this.reasonCache.get(ownerKey);
+      if (!reason) {
+        reason = new Reason(this.brain);
+        reason.see = (variable, params, target) => this.perception(variable, params, owner, target);
+        this.reasonCache.set(ownerKey, reason);
+      }
+      return reason.fn(key(name), { key: p?.index ?? '', planet: p, object: location?.__object });
+    });
+    for (const name of [
+      'Allow_Localized_SFX',
+      'Play_SFX_Event',
+      'Set_Cinematic_Camera_Key',
+      'Set_Cinematic_Target_Key',
+      'Transition_Cinematic_Camera_Key',
+      'Transition_Cinematic_Target_Key',
+      'Start_Cinematic_Camera',
+      'End_Cinematic_Camera',
+      'Fade_Screen_In',
+      'Fade_Screen_Out',
+      'Letter_Box_In',
+      'Letter_Box_Out',
+      'Point_Camera_At',
+      'Enable_Fog',
+      'Force_Weather'
+    ])
+      vm.global(name, (...args) => self.unsupported(name, args));
+  }
+
+  type(t) {
+    if (!t) return undefined;
+    let wrapper = this.types.get(t);
+    if (!wrapper) {
+      wrapper = {
+        __wrap: true,
+        __type: t,
+        __name: t.name,
+        Is_Valid: () => true,
+        Get_Name: () => key(t.name),
+        Get_Combat_Rating: () => strategicPower(t),
+        Get_Score_Cost_Credits: () => t.num('Score_Cost_Credits'),
+        Get_Build_Cost: () => t.num('Build_Cost_Credits'),
+        Get_Tech_Level: () => t.num('Tech_Level', 0),
+        Is_Hero: () => t.bool('Is_Named_Hero') || t.bool('Is_Generic_Hero'),
+        Get_Base_Level: () => t.num('Base_Level', 0),
+        Is_Build_Locked: player => {
+          const p = this.game.galaxy.players.find(x => key(x.faction) === key(player?.__faction));
+          if (!p) return false;
+          const listed = list => (list || []).some(n => key(n) === key(t.name));
+          return listed(p.lockedTypes) || (t.bool('Build_Initially_Locked') && !listed(p.unlockedTypes));
+        },
+        __missing: this.absent('Type')
+      };
+      this.types.set(t, wrapper);
+    }
+    return wrapper;
+  }
+
+  player(name) {
+    const faction = db.faction(String(name || ''));
+    if (!faction) return undefined;
+    const id = key(faction.name);
+    if (this.players.has(id)) return this.players.get(id);
+    const data = () => this.game.galaxy.players.find(p => key(p.faction) === id);
+    const f = {
+      __wrap: true,
+      __name: faction.name,
+      __faction: faction.name,
+      Is_Valid: () => true,
+      Get_Faction_Name: () => id,
+      Get_Name: () => faction.name,
+      Get_ID: () => [...db.factions.values()].indexOf(faction),
+      Get_Team: () => {
+        const p = data();
+        return p ? (p.team ?? this.game.galaxy.players.indexOf(p)) : -1;
+      },
+      Get_Clan_ID: () => (data() ? (data().clan ?? -1) : -1),
+      Get_GameSpy_Stats_Player_ID: () => -1,
+      Is_Human: () => (this.game.isHuman ? this.game.isHuman(id) : id === key(this.game.me || this.game.galaxy.active)),
+      Is_Neutral: () => faction.bool('Is_Neutral'),
+      Set_Black_Market_Tutorial: on => {
+        const p = data();
+        if (p) p.blackMarketTutorial = !!on;
+      },
+      Set_Sabotage_Tutorial: on => {
+        const p = data();
+        if (p) p.sabotageTutorial = !!on;
+      },
+      Enable_Advisor_Hints: (mode, on) => {
+        const p = data(),
+          name = { GALACTIC: 'Galactic', SPACE: 'Space', LAND: 'Land' }[key(mode)];
+        if (p && name) advisorHints(p)[name] = !!on;
+      },
+      Get_Credits: () => data()?.credits || 0,
+      Give_Money: n => {
+        const p = data();
+        if (p) {
+          adjustCredits(this.game.galaxy, p.faction, +n || 0, true);
+          if (D.on)
+            this.dbg(
+              'changes',
+              p.faction,
+              ((+n || 0) < 0 ? 'takes ' : 'gives ') + Math.abs(+n || 0) + ' credits (now ' + Math.round(p.credits) + ')'
+            );
+        }
+      },
+      Get_Tech_Level: () => data()?.tech || 0,
+      Give_Random_Sliceable_Tech: () => this.randomSliceableTech(data()),
+      Set_Tech_Level: level => {
+        const p = data();
+        if (!p || typeof level !== 'number') return;
+        raiseTech(this.game, p.faction, level);
+      },
+      Get_Difficulty: () => ({ easy: 'Easy', normal: 'Normal', hard: 'Hard' })[level(data()?.difficulty || this.game.setup?.difficulty)],
+      Lock_Tech: type => this.tech(faction.name, type?.__type, false),
+      Unlock_Tech: type => this.tech(faction.name, type?.__type, true),
+      Is_Enemy: other => {
+        const set = diplomacy(id, other?.__faction);
+        return set !== undefined ? set === 1 : faction.list('Enemies').some(n => key(n) === key(other?.__faction));
+      },
+      Is_Ally: other => {
+        if (id === key(other?.__faction)) return true;
+        const set = diplomacy(id, other?.__faction);
+        return set !== undefined ? set === 0 : faction.list('Allies').some(n => key(n) === key(other?.__faction));
+      },
+      Make_Ally: other => {
+        if (!other?.__faction) return;
+        setRelation(this.game.galaxy, id, other.__faction, 0);
+        this.game.ai?.invalidate?.();
+      },
+      Make_Enemy: other => {
+        if (!other?.__faction) return;
+        setRelation(this.game.galaxy, id, other.__faction, 1);
+        this.game.ai?.invalidate?.();
+      },
+      __missing: this.absent('Player')
+    };
+    this.players.set(id, f);
+    return f;
+  }
+
+  randomSliceableTech(player) {
+    if (!player) return null;
+    const rows = [];
+    let total = 0;
+    for (const type of slicePool(this.game.galaxy, player, false)) {
+      const weight = Math.fround(1 / type.num('Slice_Cost_Credits', 0));
+      if (!(weight > 0)) continue;
+      total = Math.fround(total + weight);
+      rows.push([type, total]);
+    }
+    if (!rows.length) {
+      if ((player.tech || 0) !== 0 || player.maxTech <= 0) return null;
+      raiseTech(this.game, player.faction, 1);
+      return this.randomSliceableTech(player);
+    }
+    const r = engineRoll(0, total, simRandom),
+      pick = (rows.find(([, at]) => r <= at) || rows[rows.length - 1])[0];
+    if (rows.length === 1) {
+      if (player.tech < player.maxTech) raiseTech(this.game, player.faction, player.tech + 1);
+    } else if (!(player.unlockedTypes ||= []).some(n => key(n) === key(pick.name))) player.unlockedTypes.push(pick.name);
+    return this.type(pick);
+  }
+
+  position(x, y, z = 0) {
+    return {
+      __wrap: true,
+      __name: 'Position',
+      __pos: true,
+      x,
+      y,
+      z,
+      Is_Valid: () => true,
+      Get_XYZ: () => new Multi(x, y, z),
+      __missing: this.absent('Position')
+    };
+  }
+  tech(owner, type, enable) {
+    const player = this.game.galaxy.players.find(p => key(p.faction) === key(owner));
+    if (!player || !type) return;
+    const add = enable ? 'unlockedTypes' : 'lockedTypes',
+      remove = enable ? 'lockedTypes' : 'unlockedTypes';
+    const name = key(type.name);
+    if (!player[add].includes(name)) player[add].push(name);
+    if (D.on) this.dbg('changes', player.faction, (enable ? 'unlocks ' : 'locks ') + type.name);
+    player[remove] = player[remove].filter(n => key(n) !== name);
+  }
+  perception(variable, params, owner, target) {
+    const name = key(variable),
+      type = target.object?.type || target.planet?.type,
+      g = this.game.galaxy,
+      p = target.planet;
+    let parameters = this.parameterCache.get(params);
+    if (!parameters) {
+      parameters = {
+        types: typeParam(params),
+        categories: catParam(params),
+        factions: params.filter(([n]) => /^Parameter_Faction$/i.test(n)).map(([, v]) => key(v))
+      };
+      this.parameterCache.set(params, parameters);
+    }
+    const { types, categories, factions } = parameters;
+    if (name === 'VARIABLE_TARGET.TYPE.ISTYPE') return types.some(n => n === key(type?.name)) ? 1 : 0;
+    if (name === 'VARIABLE_TARGET.TYPE.ISCATEGORY') return categories?.some(n => type?.categories().has(n)) ? 1 : 0;
+    const at = (object, friendly = true) =>
+      (!p || object.planet === p) && (friendly ? key(object.owner) === key(owner?.__faction) : owner?.Is_Enemy(this.player(object.owner)));
+    const matching = object =>
+      (!types.length || types.includes(key(object.type.name))) && (!categories || categories.some(c => object.type.categories().has(c)));
+    if (name === 'VARIABLE_TARGET.MAXGROUNDBASELEVEL') return target.planet?.type.num('Max_Ground_Base_Level', 0) || 0;
+    if (name === 'VARIABLE_TARGET.MAXSTRUCTURESLOTSUNNORMALIZED') return p ? planetMaxGroundSlots(p) : 0;
+    if (name === 'VARIABLE_TARGET.MAXSTARBASELEVEL') return target.planet ? planetMaxStarbase(target.planet, 0) : 0;
+    if (name === 'VARIABLE_SELF.TECHLEVEL') return owner?.Get_Tech_Level() || 0;
+    if (name === 'VARIABLE_SELF.CREDITS') return owner?.Get_Credits() || 0;
+    if (name === 'VARIABLE_SELF.GROSSINCOMEUNNORMALIZED') return playerIncome(g, owner?.__faction);
+    if (name === 'VARIABLE_SELF.PLANETSCONTROLLEDUNNORMALIZED')
+      return g.planets.filter(p => !p.background && key(p.owner) === key(owner?.__faction)).length;
+    if (name === 'VARIABLE_SELF.ISFACTION')
+      return params.some(([n, v]) => /Parameter_(Faction|Faction_Name)/i.test(n) && key(v) === key(owner?.__faction)) ? 1 : 0;
+    if (name === 'VARIABLE_SELF.ISDIFFICULTY')
+      return params.some(([, v]) =>
+        key(v).includes(key(this.game.setup?.difficulty === 'medium' ? 'Normal' : this.game.setup?.difficulty || 'Normal'))
+      )
+        ? 1
+        : 0;
+    if (name === 'VARIABLE_TARGET.BASEINCOME') return planetCreditValue(p);
+    if (name === 'VARIABLE_TARGET.INCOMEUNNORMALIZED') return p ? planetIncome(g, p) : 0;
+    if (name === 'VARIABLE_TARGET.GROUNDBASELEVELUNNORMALIZED') return p ? groundLevel(p, p.owner) : 0;
+    if (name === 'VARIABLE_TARGET.STARBASELEVELUNNORMALIZED' || name === 'VARIABLE_TARGET.STARBASELEVEL') return p?.spaceLevel || 0;
+    if (name === 'VARIABLE_TARGET.MAXSTARBASELEVELUNNORMALIZED') return p ? planetMaxStarbase(p, 0) : 0;
+    if (name === 'VARIABLE_TARGET.OPENSTRUCTURESLOTSUNNORMALIZED')
+      return p ? Math.max(0, planetMaxGroundSlots(p, 0) - p.groundStructures.length) : 0;
+    if (name === 'VARIABLE_TARGET.HASSTRUCTURE' || name === 'VARIABLE_SELF.HASSTRUCTURE')
+      return this.objects().some(o => at(o) && matching(o)) ? 1 : 0;
+    if (name === 'VARIABLE_TARGET.ACTIVETRADEROUTES') {
+      if (!p) return 0;
+      const routes = g.routes.filter(r => r.a === p.index || r.b === p.index),
+        source = this.player(p.owner);
+      return routes.length
+        ? routes.filter(r => source?.Is_Ally(this.player(g.planets[r.a === p.index ? r.b : r.a].owner))).length / routes.length
+        : 0;
+    }
+    if (name === 'VARIABLE_TARGET.TRADEROUTES') {
+      const counts = g.planets.map(() => 0);
+      for (const r of g.routes) {
+        counts[r.a]++;
+        counts[r.b]++;
+      }
+      const maximum = Math.max(0, ...counts);
+      return p && maximum ? counts[p.index] / maximum : 0;
+    }
+    if (name === 'VARIABLE_TARGET.ISCONNECTEDTO') {
+      const destinations = params.filter(([n]) => /Parameter_(Type|Planet|Location)/i.test(n)).map(([, v]) => key(v));
+      if (!p) return 0;
+      const seen = new Set([p.index]),
+        queue = [p.index];
+      for (let i = 0; i < queue.length; i++) {
+        const at = queue[i];
+        if (destinations.includes(key(g.planets[at].name))) return 1;
+        for (const link of g.links?.[at] || []) {
+          const next = typeof link === 'number' ? link : link.to;
+          if (next != null && !seen.has(next)) {
+            seen.add(next);
+            queue.push(next);
+          }
+        }
+      }
+      return 0;
+    }
+    const presence = /^VARIABLE_TARGET\.(FRIENDLYFORCE|ENEMYFORCE)\.HAS(SPACE|GROUND)FORCE$/.exec(name);
+    if (presence) {
+      if (!p) return 0;
+      const friendly = presence[1] === 'FRIENDLYFORCE',
+        space = presence[2] === 'SPACE';
+      const matches = who =>
+        (friendly ? owner?.Is_Ally(this.player(who)) : owner?.Is_Enemy(this.player(who))) &&
+        (!factions.length || factions.includes(key(who)));
+      return space
+        ? +g.fleets.some(
+            f => f.planet === p.index && !f.leg && matches(f.owner) && f.units.some(u => !u.dead && !strategicStealth(u, f.owner))
+          )
+        : +p.garrison.some(u => !u.dead && matches(u.owner));
+    }
+    if (name === 'VARIABLE_TARGET.FRIENDLYFORCE.HASGROUNDUNITSBITFIELD')
+      return this.objects().some(o => at(o) && forceKind(o.type) === 'company' && matching(o)) ? 1 : 0;
+    if (name === 'VARIABLE_TARGET.FRIENDLYFORCE.HASSPACEUNITSBITFIELD')
+      return this.objects().some(o => at(o) && ['starship', 'squadron'].includes(forceKind(o.type)) && matching(o)) ? 1 : 0;
+    if (name === 'VARIABLE_TARGET.ISOWNEDBYSELF') return key(target.planet?.owner) === key(owner?.__faction) ? 1 : 0;
+    const flag = /^VARIABLE_STORYFLAG\[([^\]]+)\]$/i.exec(variable);
+    if (flag) return +this.flags.get(flag[1]) || 0;
+    if (/\.STRUCTURECOUNT$/.test(name)) {
+      return this.objects().filter(
+        o =>
+          (!target.planet || o.planet === target.planet) &&
+          key(o.owner) === key(owner?.__faction) &&
+          (!types.length || types.includes(key(o.type.name))) &&
+          (!categories || categories.some(n => o.type.categories().has(n)))
+      ).length;
+    }
+    const mind = !this.askingMind && owner?.__faction && this.game.ai?.perceiver?.(owner.__faction);
+    if (mind) {
+      this.askingMind = true;
+      try {
+        const value = mind.read(variable, params, target);
+        if (Number.isFinite(+value)) return +value;
+      } catch {
+      } finally {
+        this.askingMind = false;
+      }
+    }
+    this.unsupported('Perception.' + variable);
+    return 0;
+  }
+  planet(p) {
+    if (!p) return undefined;
+    let wrapper = this.planets.get(p);
+    if (!wrapper) {
+      wrapper = {
+        __wrap: true,
+        __name: p.name,
+        __planet: p,
+        Force_Test_Space_Conflict: () => {
+          const moved = replaceFirstFleet(this.game.galaxy, p);
+          if (!moved) return undefined;
+          this.game.fleetView?.(moved)?.catch?.(() => {});
+          this.game.mergeFleets?.();
+          const orbit = this.game.galaxy.fleets.find(f => f.units.includes(moved.units[0]));
+          return orbit ? this.game.battles?.testSpace(p.index, orbit.owner) : undefined;
+        },
+        Is_Valid: () => true,
+        Get_Type: () => this.type(p.type),
+        Get_Owner: () => this.ownerPlayer(p.owner),
+        Get_Position: () => this.position(...p.pos),
+        Get_Planet_Location: () => wrapper,
+        Get_Next_Starbase_Type: () => this.nextBase(p, true),
+        Get_Affiliated_Indigenous_Type: player => {
+          const faction = key(player?.__faction),
+            friends = new Set([faction, ...(db.faction(faction)?.list('Allies') || []).map(key)]);
+          let best,
+            most = -Infinity;
+          for (const [name, count] of p.type.tuples('Potential_Indigenous_Power')) {
+            const t = db.type(name);
+            if (t && t.list('Affiliation').some(f => friends.has(key(f))) && +count > most) {
+              most = +count;
+              best = t;
+            }
+          }
+          return best ? this.type(best) : undefined;
+        },
+        Get_Game_Object: () => wrapper,
+        Get_Starbase_Level: () => p.spaceLevel || 0,
+        Get_Groundbase_Level: () => p.groundLevel || 0,
+        Get_Final_Blow_Player: () => this.player(p.finalBlowOwner || this.neutralOwner()),
+        Is_Planet_Destroyed: () => !!p.destroyed,
+        Is_Corrupted: () => (p.currentCorruption ?? -1) !== -1,
+        Get_Is_Planet_AI_Usable: () =>
+          !p.background && !p.destroyed && !p.restricted && (this.game.galaxy.autoReveal !== false || !!p.revealed),
+        Change_Owner: owner => {
+          if (owner?.__faction) {
+            const old = planetFactionChange(this.game, p, owner.__faction);
+            this.planetCaptured(p, old);
+            if (D.on) this.dbg('changes', owner.__faction, nameOf(p) + ' given to ' + owner.__faction + (old ? ' (was ' + old + ')' : ''));
+          }
+        },
+        Attach_Particle_Effect: (type, bone) => {
+          this.game.attachParticle?.(p, type?.__name ?? type, typeof bone === 'string' ? bone : null);
+        },
+        __missing: this.absent('Planet')
+      };
+      this.planets.set(p, wrapper);
+    }
+    return wrapper;
+  }
+
+  objectIndex() {
+    const list = this.objects();
+    if (this.indexed?.list === list) return this.indexed;
+    const byType = new Map(),
+      byOwner = new Map(),
+      add = (m, k, o) => {
+        const a = m.get(k);
+        if (a) a.push(o);
+        else m.set(k, [o]);
+      };
+    for (const o of list) {
+      add(byType, key(o.type.name), o);
+      add(byOwner, key(o.owner), o);
+    }
+    for (const o of list)
+      for (const n of new Set(o.type.list('Company_Units').map(key)))
+        if (n !== key(o.type.name) && db.type(n)) add(byType, n, this.member(o, db.type(n)));
+    return (this.indexed = { list, byType, byOwner });
+  }
+  member(company, type) {
+    const members = (this.members ||= new WeakMap());
+    let byType = members.get(company);
+    if (!byType) members.set(company, (byType = new Map()));
+    let m = byType.get(type);
+    if (!m) {
+      const record = company.record || company;
+      m = {
+        type,
+        record,
+        company,
+        get owner() {
+          return company.owner;
+        },
+        set owner(v) {
+          company.owner = v;
+        },
+        get planet() {
+          return company.planet;
+        },
+        set planet(v) {
+          company.planet = v;
+        },
+        get pos() {
+          return company.pos;
+        },
+        get dead() {
+          return !!(company.dead || record.dead);
+        },
+        set dead(v) {
+          if (v) company.dead = true;
+        }
+      };
+      byType.set(type, m);
+    }
+    return m;
+  }
+
+  generatedSave(plot) {
+    return generatedPlotSave(plot);
+  }
+  restoreGenerated(saved) {
+    return restoreGeneratedPlot(this, saved);
+  }
+  objects() {
+    if (this.objectCache) return this.objectCache;
+    const out = this.created.filter(o => !o.dead);
+    for (const p of this.game.galaxy.planets) {
+      for (const record of [...(p.groundStructures || []), ...(p.orbitalStructures || []), ...(p.garrison || [])]) {
+        if (record.dead) continue;
+        const wrapper = this.object(record, p);
+        if (wrapper) out.push(wrapper.__object);
+      }
+    }
+    for (const fleet of this.game.galaxy.fleets)
+      for (const record of fleet.units) {
+        if (record.dead) continue;
+        const wrapper = this.object(record, this.game.galaxy.planets[fleet.planet], fleet.owner);
+        if (wrapper) out.push(wrapper.__object);
+      }
+    return (this.objectCache = out);
+  }
+  dbg(kind, faction, text) {
+    const i = this.current,
+      g = this.game.galaxy,
+      side = g.players.find(p => key(p.faction) === key(faction)) || { faction };
+    D.log(
+      kind,
+      'G',
+      g.time,
+      who(side),
+      (i && i.name ? i.name + ': ' : '') + text,
+      !i ? 'story' : i.plan ? 'plan' : i.freeStore ? 'freestore' : 'story'
+    );
+  }
+  spawn(type, where, owner) {
+    const t = type?.__type || db.type(String(type || '')),
+      planet = where?.__planet || where?.__object?.planet;
+    if (!t || !planet || !owner?.__faction) return undefined;
+    this.objectCache = null;
+    this.reasonCache.clear();
+    const fleets = this.game.galaxy.fleets,
+      firstNewFleet = fleets.length;
+    const record = placeStartingForce(planet, owner.__faction, t, fleets);
+    if (record) this.game.victory?.heroSpawned(t, owner.__faction);
+    if (D.on)
+      this.dbg(
+        'spawn',
+        owner.__faction,
+        record ? 'spawned ' + nameOf(record) + ' at ' + nameOf(planet) : 'could not spawn ' + t.name + ' at ' + nameOf(planet)
+      );
+    for (let i = firstNewFleet; i < fleets.length; i++)
+      this.game.fleetView?.(fleets[i])?.catch?.(error => this.errors.set('Spawn_Unit model', error.message));
+    if (record) return this.object(record, planet, owner.__faction).__object;
+    return undefined;
+  }
+  spawnReward(p, owner) {
+    const g = this.game.galaxy,
+      type = db.type(String(p[0] || '').trim());
+    if (!type) return false;
+    const real = g.planets.filter(q => !q.background);
+    let named = null;
+    if (String(p[1] || '').trim()) {
+      named = real.find(q => key(q.type.name) === key(p[1])) || real.find(q => key(q.owner) === key(owner)) || null;
+      if (!named) return false;
+    }
+    if (!named) return false;
+    const held = q => key(q.owner) === key(owner),
+      orbitOwner = q => {
+        if (q.station && (q.spaceLevel || 0) > 0) return q.stationOwner || q.owner;
+        const here = g.fleets.filter(f => f.planet === q.index && f.units.length);
+        return (here.find(f => !f.leg) || here[0])?.owner ?? null;
+      },
+      clear = q => {
+        const o = orbitOwner(q);
+        return !o || key(o) === key(owner);
+      },
+      nearest = test => {
+        let best = null,
+          d = Infinity;
+        for (const q of real) {
+          if (!test(q)) continue;
+          const dd = q.pos.reduce((s, n, k) => s + (n - named.pos[k]) ** 2, 0);
+          if (dd < d) [best, d] = [q, dd];
+        }
+        return best;
+      };
+    let at = held(named) ? named : nearest(held);
+    if (!at) return false;
+    const o = orbitOwner(at);
+    if (o && key(o) !== key(owner)) {
+      const alt = held(named) && clear(named) ? named : nearest(q => held(q) && clear(q));
+      if (alt) at = alt;
+    }
+    const count = String(p[2] ?? '').trim() ? parseInt(p[2], 10) || 0 : 1;
+    if (count < 1) return false;
+    const fleets = g.fleets,
+      first = fleets.length;
+    let made = 0;
+    for (let i = 0; i < count; i++) {
+      const record = placeStartingForce(at, owner, type, fleets);
+      if (!record) continue;
+      made++;
+      this.game.victory?.heroSpawned(type, owner);
+      this.game.ai?.freeStores?.get(key(owner))?.add(record);
+      if (key(owner) === key(this.game.me)) {
+        flashSpawned(this.game, at, fleets.find(f => f.units.includes(record)) || null);
+        this.game.radar?.flash(at.index, true, 1.5);
+      }
+    }
+    for (let i = first; i < fleets.length; i++) this.game.fleetView?.(fleets[i])?.catch?.(() => {});
+    const moved = replaceFirstFleet(g, at);
+    if (moved) {
+      this.game.fleetView?.(moved)?.catch?.(() => {});
+      this.game.mergeFleets?.();
+    }
+    const orbit = moved && g.fleets.find(f => f.units.includes(moved.units[0]));
+    if (orbit) {
+      this.fleetEntered(orbit, at);
+      for (const pulled of pullIn(g, at.index, orbit)) this.fleetEntered(pulled, at);
+      this.game.battles?.arrive(orbit, at.index);
+    }
+    this.objectCache = null;
+    this.reasonCache.clear();
+    return made > 0;
+  }
+  createGeneric(type, where, owner) {
+    const t = type?.__type || db.type(String(type || '')),
+      planet = where?.__planet || where?.__object?.planet;
+    const pos = where?.__pos ? [where.x, where.y, where.z] : where?.__object?.pos || planet?.pos;
+    if (!t || !owner?.__faction || !pos) return undefined;
+    const object = { type: t, owner: owner.__faction, planet: planet || null, pos: pos.slice(), dead: false };
+    this.created.push(object);
+    this.objectCache = null;
+    return this.object(object);
+  }
+  object(record, planet = record?.planet, owner = record?.owner) {
+    if (!record) return undefined;
+    let result = this.objectWrappers.get(record);
+    if (result) {
+      if (planet) result.__object.planet = planet;
+      if (owner) result.__object.owner = owner;
+      return result;
+    }
+    const object =
+      record.planet || record.pos
+        ? record
+        : { record, type: record.carries || record.type, owner: owner || planet?.owner, planet, dead: false };
+    if (record.noAI) object.noAI = true;
+    result = {
+      __wrap: true,
+      __name: object.type.name,
+      __object: object,
+      Is_Valid: () => !object.dead && !record.dead,
+      Get_Type: () => this.type(object.type),
+      Get_Owner: () => this.ownerPlayer(object.owner),
+      Get_Planet_Location: () => this.planet(object.planet),
+      Get_Game_Scoring_Type: () => this.type(record.carries || object.type),
+      Get_Final_Blow_Player: () => this.player(object.finalBlowOwner || this.neutralOwner()),
+      Force_Test_Space_Conflict: () => (object.planet ? this.game.battles?.testSpace(object.planet.index, object.owner) : undefined),
+      Get_Position: () => this.position(...(object.pos || object.planet?.pos || [0, 0, 0])),
+      Get_Game_Object: () => result,
+      Service_Wrapper: () => {},
+      Is_Category: category => object.type.categories().has(key(category)),
+      Has_Property: name => typeHasProperty(object.type, name),
+      Contains_Hero: () => this.containedHeroes(object).length > 0,
+      Get_Contained_Heroes: () => this.containedHeroes(object).map(o => this.object(o)),
+      Contains_Object_Type: type => this.containsType(object.type, type),
+      Has_Ability: () => false,
+      Is_Ability_Ready: () => false,
+      Is_Ability_Active: () => false,
+      Is_Ability_Autofire: () => false,
+      Get_AI_Power_Vs_Unit: () => strategicPower(object.type),
+      Can_Garrison_Fire: () => false,
+      Show_Emitter: () => {},
+      Set_Targeting_Stickiness_Time_Threshold: () => {},
+      Set_Prefer_Ground_Over_Space: () => {},
+      Set_All_Abilities_Autofire: () => {},
+      Cancel_Ability: () => {},
+      Is_Transport: () => forceKind(object.type) === 'company',
+      Can_Land_On_Planet: target => {
+        const p = target?.__planet;
+        return (
+          !!p &&
+          forceKind(object.type) === 'company' &&
+          surfaceReachable(p) &&
+          planetAllowsCompany(p, object.type) &&
+          p.garrison.length < db.constants.num('Max_Ground_Forces_On_Planet', 10)
+        );
+      },
+      Get_Garrisoned_Units: () => [],
+      Prevent_AI_Usage: on => {
+        // kept on the galaxy record too, so the save and the return from a battle keep it
+        object.noAI = !!on;
+        if (on) record.noAI = true;
+        else delete record.noAI;
+      },
+      Mark_Parent_Mode_Object_For_Death: () => {
+        object.deleteAfterBattle = true;
+      },
+      Despawn: () => this.despawn(object),
+      Activate_Ability: filter => {
+        this.activate(object, filter);
+      },
+      Set_Check_Contested_Space: on => {
+        record.checkContestedSpace = !!on;
+      },
+      Override_Max_Speed: scale => {
+        const k = +scale;
+        if (Number.isFinite(k) && k > 0) record.speedScale = k;
+        else delete record.speedScale;
+      },
+      Get_Parent_Object: () => {
+        const g = this.game.galaxy,
+          f = g.fleets.find(x => x.units.includes(record));
+        if (f) return this.galacticFleet(f);
+        return object.planet ? this.planet(object.planet) : undefined;
+      },
+      __missing: this.absent('Object')
+    };
+    this.objectWrappers.set(record, result);
+    if (object !== record) this.objectWrappers.set(object, result);
+    return result;
+  }
+  containedHeroes(object) {
+    const t = object.type,
+      hero = x => x.bool('Is_Named_Hero') || x.bool('Is_Generic_Hero');
+    if (hero(t)) return [object];
+    return [...new Set(t.list('Company_Units').map(key))]
+      .map(n => db.type(n))
+      .filter(x => x && hero(x))
+      .map(x => this.member(object, x));
+  }
+  containsType(t, wanted) {
+    const name = key(wanted?.__type?.name || wanted);
+    if (!name) return false;
+    const seen = new Set(),
+      walk = x => {
+        if (!x || seen.has(x)) return false;
+        seen.add(x);
+        if (key(x.name) === name) return true;
+        return [...x.list('Company_Units'), ...x.list('Squadron_Units')].some(n => walk(db.type(n)));
+      };
+    return walk(t);
+  }
+  nextBase(p, space) {
+    if (!p) return undefined;
+    const owner = space ? p.stationOwner || p.owner : p.owner,
+      current = space ? p.station : p.groundStructures?.find(u => !u.dead && key(u.type.tag) === 'GROUNDBASE')?.type;
+    let next = current ? db.type(current.str('Next_Level_Base')) : null;
+    if (!current) {
+      const faction = key(db.faction(owner)?.name);
+      const base = space
+        ? { REBEL: 'Rebel_Star_Base_1', EMPIRE: 'Empire_Star_Base_1' }[faction]
+        : { REBEL: 'Rebel_Ground_Base_1', EMPIRE: 'Empire_Ground_Base_1', PIRATES: 'Pirate_Ground_Base_1' }[faction];
+      next = base ? db.type(base) : null;
+    }
+    if (!next) return undefined;
+    const max = space ? planetMaxStarbase(p) : p.type.num('Max_Ground_Base', 5);
+    return next.num('Base_Level', 0) > max ? undefined : this.type(next);
+  }
+  despawn(object) {
+    this.objectCache = null;
+    this.reasonCache.clear();
+    object.dead = true;
+    const record = object.record || object;
+    record.dead = true;
+    if (record.memberOf) {
+      if (this.memberCache?.get(record.memberOf)?.some(m => !m.dead)) return;
+      return this.despawn(record.memberOf);
+    }
+    const g = this.game.galaxy;
+    for (const p of g.planets)
+      for (const list of ['groundStructures', 'orbitalStructures', 'garrison']) {
+        const index = p[list]?.indexOf(record);
+        if (index >= 0) p[list].splice(index, 1);
+      }
+    for (let i = g.fleets.length - 1; i >= 0; i--) {
+      const fleet = g.fleets[i],
+        index = fleet.units.indexOf(record);
+      if (index >= 0) fleet.units.splice(index, 1);
+      if (!fleet.units.length) {
+        const view = this.game.fleetViews?.get(fleet);
+        if (view?.inst?.root) this.game.scene?.remove(view.inst.root);
+        this.game.fleetViews?.delete(fleet);
+        g.fleets.splice(i, 1);
+      }
+    }
+  }
+  galacticFleet(f) {
+    const g = this.game.galaxy,
+      at = f.leg ? null : g.planets[f.planet];
+    const wrap = this.fleet(
+      f.units.filter(u => !u.dead).map(u => this.object(u, at || undefined, f.owner)),
+      f
+    );
+    return wrap;
+  }
+  fleet(list, galactic = null) {
+    const objects = (Array.isArray(list) ? list : []).map(o => o?.__object).filter(Boolean);
+    const home = () => galactic || this.game.galaxy.fleets.find(f => objects.some(o => f.units.includes(o.record || o)));
+    return {
+      __wrap: true,
+      __name: 'Fleet',
+      __force: true,
+      __objects: objects,
+      Is_Valid: () => objects.some(o => !o.dead),
+      Get_Unit_Table: () => objects.filter(o => !o.dead).map(o => this.object(o)),
+      Get_Type: () => {
+        const live = objects.filter(o => !o.dead),
+          squad = live.length === 1 && forceKind(live[0].type) === 'squadron';
+        return this.type(squad ? live[0].type : db.type('Galactic_Fleet') || live[0]?.type);
+      },
+      Contains_Hero: () => objects.some(o => !o.dead && this.containedHeroes(o).length),
+      Get_Contained_Heroes: () => objects.filter(o => !o.dead).flatMap(o => this.containedHeroes(o).map(h => this.object(h))),
+      Contains_Object_Type: type => objects.some(o => !o.dead && this.containsType(o.type, type)),
+      Destroy_Contained_Objects: fraction => {
+        const live = objects.filter(o => !o.dead),
+          keep = Math.round((1 - Math.max(0, Math.min(1, +fraction || 0))) * live.length);
+        for (let n = live.length; n > keep; n--) this.despawn(live.splice(Math.floor(simRandom() * live.length), 1)[0]);
+      },
+      Get_Owner: () => this.player(objects[0]?.owner),
+      Get_Planet_Location: () => this.planet(objects[0]?.planet),
+      Activate_Ability: filter => {
+        for (const o of objects) this.activate(o, filter);
+      },
+      Move_To: target => this.moveFleet(objects, target),
+      Can_Move: () => {
+        const f = home();
+        return f ? !f.leg && f.planet >= 0 : undefined;
+      },
+      Get_Parent_Object: () => {
+        const f = home();
+        if (f) return f.leg ? undefined : this.planet(this.game.galaxy.planets[f.planet]);
+        return this.planet(objects[0]?.planet);
+      },
+      Invade: () => {
+        const f = home(),
+          g = this.game.galaxy;
+        if (!f || f.leg) return false;
+        const p = g.planets[f.planet];
+        if (!p || !f.units.some(u => !u.dead && forceKind(u.carries || u.type) === 'company')) return false;
+        return !!this.game.land?.(f, p.index);
+      },
+      __missing: this.absent('Fleet')
+    };
+  }
+  moveFleet(objects, target) {
+    const g = this.game.galaxy,
+      to = target?.__planet || target?.__object?.planet;
+    if (!to) return undefined;
+    const records = new Set(objects.filter(o => !o.dead).map(o => o.record || o));
+    const held = g.fleets.filter(f => !f.leg && f.planet >= 0 && f.units.some(u => records.has(u)));
+    if (!held.length) return undefined;
+    const fleet = held[0];
+    for (const other of held.slice(1)) {
+      if (other.planet !== fleet.planet || key(other.owner) !== key(fleet.owner)) continue;
+      const moving = other.units.filter(u => records.has(u));
+      other.units = other.units.filter(u => !records.has(u));
+      fleet.units.push(...moving);
+    }
+    g.fleets = g.fleets.filter(f => f.units.length);
+    const from = fleet.planet;
+    if (fleet.planet !== to.index && !orderMove(g, fleet, to.index)) return undefined;
+    if (D.on)
+      this.dbg(
+        'move',
+        fleet.owner,
+        'fleet of ' + group([...records]) + (from !== to.index ? ' from ' + nameOf(g.planets[from]) : '') + ' to ' + nameOf(to)
+      );
+    const born = g.time || 0,
+      holders = () => g.fleets.filter(f => f.units.some(u => records.has(u) && !u.dead));
+    const arrived = () => holders().some(f => !f.leg && f.planet === to.index),
+      gone = () => !holders().some(f => f.leg || f.planet === to.index || f === fleet);
+    return {
+      __wrap: true,
+      __name: 'Block',
+      Is_Valid: () => true,
+      IsFinished: () => (g.time || 0) > born && (arrived() || gone()),
+      Result: () => arrived()
+    };
+  }
+  presentTypes(planet) {
+    const g = this.game.galaxy,
+      out = new Set();
+    for (const f of g.fleets) if (f.planet === planet.index && !f.leg) for (const u of f.units) if (!u.dead) addTypes(out, u);
+    for (const u of [...planet.garrison, ...planet.groundStructures, ...planet.orbitalStructures]) if (!u.dead) addTypes(out, u);
+    if (planet.station) out.add(key(planet.station.name));
+    return out;
+  }
+  fleetArrival(fleet, planet) {
+    const live = fleet.units.filter(u => !u.dead);
+    const types = new Set();
+    for (const u of live) addTypes(types, u);
+    return { live, object: { owner: fleet.owner, types, count: live.length, raid: fleet.raid === planet.index } };
+  }
+  fleetHeroes(live) {
+    const out = [];
+    for (const u of live) {
+      const type = u.carries || u.type;
+      if (type.bool('Is_Named_Hero')) out.push(type.name);
+      for (const n of [...type.list('Company_Units'), ...type.list('Squadron_Units')]) {
+        const member = db.type(n);
+        if (member && (member.bool('Is_Named_Hero') || member.bool('Is_Generic_Hero'))) out.push(member.name);
+      }
+    }
+    return out;
+  }
+  fleetEntered(fleet, planet) {
+    const { live, object } = this.fleetArrival(fleet, planet);
+    this.signalArrival('STORY_ENTER', planet, object);
+    for (const hero of this.fleetHeroes(live)) this.signalHero('STORY_MOVE', hero, planet);
+  }
+  entryAllowed(fleet, planet) {
+    const { live, object } = this.fleetArrival(fleet, planet),
+      waiting = type => (this.eventTypes.get(type) || []).filter(e => this.waiting(e));
+    if (waiting('STORY_ENTER').some(e => this.arrivalMatches(e, planet, object))) return true;
+    const heroes = this.fleetHeroes(live);
+    if (heroes.length && waiting('STORY_MOVE').some(e => heroes.some(h => this.heroMatches(e, h, planet)))) return true;
+    return live.some(u => u.carries) && waiting('STORY_LAND_ON').some(e => this.arrivalMatches(e, planet, object));
+  }
+  invasionBounced(planet) {
+    const names = new Set([key(planet.type?.name), key(planet.name)]);
+    const e = (this.eventTypes.get('STORY_INVASION_BOUNCED') || []).find(
+      e =>
+        this.waiting(e) &&
+        String(e.params[0] || '')
+          .split(/[\s,]+/)
+          .some(n => names.has(key(n)))
+    );
+    if (!e) return false;
+    this.fire(e);
+    return true;
+  }
+  fleetBounced(fleet, planet) {
+    this.signalArrival('STORY_FLEET_BOUNCED', planet, this.fleetArrival(fleet, planet).object, fleet.owner);
+  }
+  unitLanded(planet, unit) {
+    const types = new Set();
+    addTypes(types, unit);
+    this.signalArrival('STORY_LAND_ON', planet, { owner: unit.owner, types, count: 1, raid: false });
+    const type = unit.carries || unit.type;
+    if (type.bool('Is_Named_Hero')) this.signalHero('STORY_DEPLOY', type.name, planet);
+  }
+  abilityLanded(planet, actor) {
+    const record = actor.record || actor;
+    this.signalArrival('STORY_LAND_ON', planet);
+    this.signalHero('STORY_DEPLOY', (record.carries || record.type)?.name, planet);
+  }
+  activate(object, filter) {
+    return groundActivated(this.game, object, filter, (actor, ability) => this.neutralize(actor, ability));
+  }
+  neutralize(object, ability) {
+    const g = this.game.galaxy,
+      planet = g.planets[object.planet?.index ?? object.planet];
+    if (!planet || !ability) return false;
+    const rows = this.neutralizeRows(object, ability, planet),
+      owner = g.players.find(p => key(p.faction) === key(object.owner));
+    const human = this.game.isHuman ? this.game.isHuman(object.owner) : key(object.owner) === key(this.game.me || g.active);
+    if (!rows.length) {
+      if (human) this.game.audio?.play('GUI_Bad_Sound');
+      return false;
+    }
+    const choose = row => this.neutralizeExecute(object, ability, planet, row);
+    if (!human) {
+      const affordable = rows.filter(r => r.valid && owner && owner.credits >= r.cost);
+      return affordable.length ? choose(affordable[Math.floor(simRandom() * affordable.length)]) : false;
+    }
+    if (this.game.setup?.net) {
+      const id = (this.choiceId = (this.choiceId || 0) + 1);
+      (this.choices ||= new Map()).set(id, { object, ability, planet, rows, owner: key(object.owner) });
+      if (key(object.owner) === key(this.game.localFaction ?? this.game.me))
+        this.popup.open(
+          rows,
+          (row, gui) => {
+            this.game.order({ c: 'choice', id, index: Number.isInteger(row?.key) ? row.key : rows.indexOf(row), gui });
+            return true;
+          },
+          { cancel: gui => this.game.order({ c: 'choice', id, index: -1, gui }) }
+        );
+      return true;
+    }
+    this.popup.open(rows, choose);
+    return true;
+  }
+  neutralizeAnswer(faction, id, index, gui) {
+    const c = this.choices?.get(id);
+    if (!c || key(faction) !== c.owner || (index >= 0 && !c.rows[index])) return;
+    this.choices.delete(id);
+    if (key(this.game.localFaction ?? this.game.me) === c.owner) this.popup.close();
+    if (index >= 0) this.neutralizeExecute(c.object, c.ability, c.planet, c.rows[index]);
+    if (gui && NeutralizeShell.control(gui, index >= 0)) this.clickGUI(gui);
+  }
+  heroTypes(type) {
+    const members = [...type.list('Company_Units'), ...type.list('Squadron_Units')].map(n => db.type(n)).filter(Boolean);
+    return (members.length ? members : [type]).filter(t => t.bool('Is_Named_Hero') || t.bool('Is_Generic_Hero'));
+  }
+  neutralizeRows(object, ability, planet) {
+    const hunterMajor = this.heroTypes(object.type).some(t => t.bool('Is_Named_Hero')),
+      yes = v => /^(yes|true|1)$/i.test(String(v || '').trim()),
+      rows = [];
+    for (const o of this.objects()) {
+      if (o.dead || o.planet !== planet || key(o.owner) === key(object.owner) || o === object) continue;
+      for (const type of this.heroTypes(o.type)) {
+        const major = type.bool('Is_Named_Hero');
+        const valid =
+          yes(ability.val(major ? 'Can_Neutralize_Major_Heroes' : 'Can_Neutralize_Minor_Heroes', 'No')) &&
+          type.bool(hunterMajor ? 'Can_Be_Neutralized_By_Major_Heroes' : 'Can_Be_Neutralized_By_Minor_Heroes', true);
+        rows.push({
+          object: o,
+          type,
+          major,
+          valid,
+          ownerTime: this.respawnRoll(ability, 'Owner_Respawn_Time_In_Secs'),
+          targetTime: this.respawnRoll(ability, 'Target_Respawn_Time_In_Secs'),
+          cost: Math.round(this.neutralizeCost(ability, planet, o, type, major))
+        });
+      }
+    }
+    const siphoner = planet.creditSiphonOwner,
+      siphonType = planet.creditSiphonType && db.type(planet.creditSiphonType);
+    if (
+      siphoner &&
+      siphoner !== -1 &&
+      siphonType &&
+      !(
+        key(siphoner) === key(object.owner) ||
+        db
+          .faction(siphoner)
+          ?.list('Allies')
+          .some(n => key(n) === key(object.owner))
+      )
+    ) {
+      const major = siphonType.bool('Is_Named_Hero'),
+        valid =
+          yes(ability.val(major ? 'Can_Neutralize_Major_Heroes' : 'Can_Neutralize_Minor_Heroes', 'No')) &&
+          siphonType.bool(hunterMajor ? 'Can_Be_Neutralized_By_Major_Heroes' : 'Can_Be_Neutralized_By_Minor_Heroes', true),
+        target = { owner: siphoner, type: siphonType };
+      rows.push({
+        object: target,
+        siphon: true,
+        type: siphonType,
+        major,
+        valid,
+        ownerTime: this.respawnRoll(ability, 'Owner_Respawn_Time_In_Secs'),
+        targetTime: this.respawnRoll(ability, 'Target_Respawn_Time_In_Secs'),
+        cost: Math.round(this.neutralizeCost(ability, planet, target, siphonType, major))
+      });
+    }
+    return rows;
+  }
+  respawnRoll(ability, tag) {
+    const [lo, hi = lo] = String(ability.val(tag, '') || '')
+      .split(/[\s,]+/)
+      .map(parseFloat)
+      .filter(Number.isFinite);
+    if (!(lo > 0) || !(hi > 0)) return 0;
+    const a = Math.min(lo, hi),
+      b = Math.max(lo, hi);
+    return Math.fround((b - a) * (Math.floor(simRandom() * 32768) / 32767) + a);
+  }
+  neutralizeCost(ability, planet, target, type, major) {
+    const curve = (tag, x) => {
+      const v = String(ability.val(tag, '') || '')
+          .split(/[\s,]+/)
+          .map(parseFloat)
+          .filter(Number.isFinite),
+        pts = [];
+      for (let i = 0; i + 1 < v.length; i += 2) pts.push([v[i], v[i + 1]]);
+      if (!pts.length) return 0;
+      if (x <= pts[0][0]) return pts[0][1];
+      for (let i = 1; i < pts.length; i++)
+        if (x <= pts[i][0]) {
+          const [x0, y0] = pts[i - 1],
+            [x1, y1] = pts[i];
+          return x1 > x0 ? y0 + ((y1 - y0) * (x - x0)) / (x1 - x0) : y1;
+        }
+      return pts.at(-1)[1];
+    };
+    const base =
+      type.num('Neutralization_Cost', 0) * (+ability.val(major ? 'General_Major_Hero_Cost_Mod' : 'General_Minor_Hero_Cost_Mod', '1') || 0);
+    let protection = 1;
+    for (const o of this.objects()) {
+      if (o.dead || o.planet !== planet || key(o.owner) !== key(target.owner)) continue;
+      for (const t of [o.type, ...this.heroTypes(o.type)])
+        for (const a of t.sub('Abilities').flatMap(n => n.children))
+          if (key(a.tag) === 'HERO_PROTECTION_ABILITY')
+            protection = Math.max(protection, +a.val('Neutralization_Cost_Multiplier', '1') || 1);
+    }
+    const corrupted = (planet.currentCorruption ?? -1) !== -1 ? 1 : 0;
+    return (
+      base +
+      curve('Cost_Mod_By_Base_Level', groundLevel(planet, planet.owner)) * base +
+      (protection - 1) * base +
+      (major ? curve('Cost_Mod_By_Previous_Neutralizations', this.neutralized?.get(key(type.name)) || 0) * base : 0) -
+      curve('Cost_Mod_By_Planetary_Corruption_Level', corrupted) * base
+    );
+  }
+  neutralizeExecute(object, ability, planet, row) {
+    const g = this.game.galaxy,
+      owner = g.players.find(p => key(p.faction) === key(object.owner)),
+      human = key(object.owner) === key(this.game.me);
+    const gone = row?.siphon
+      ? key(planet.creditSiphonOwner) !== key(row.object.owner) || planet.creditSiphonType !== row.type.name
+      : row?.object.dead;
+    if (!row || !row.valid || !owner || owner.credits < row.cost || gone || object.dead) {
+      if (human) this.game.audio?.play('GUI_Bad_Sound');
+      return false;
+    }
+    const mine = object.record || object;
+    if (planet.type.bool('Planet_Vigilance') && this.heroTypes(object.type).some(t => t.bool('Is_Generic_Hero'))) {
+      if (human) this.game.notify?.(db.t('TEXT_NEUTRALIZE_HERO_FAILURE_VIGILANCE'), object.owner);
+      else if (key(row.object.owner) === key(this.game.me))
+        this.game.notify?.(db.t('TEXT_NEUTRALIZE_HERO_PREVENTED_VIGILANCE'), row.object.owner);
+      this.despawn(object);
+      return true;
+    }
+    if (row.siphon) clearSiphon(planet);
+    else {
+      const target = row.object.record || row.object;
+      this.despawn(row.object);
+      scheduleHeroRespawn(this.game, target, planet, row.object.owner, object.owner, row.targetTime ?? 0, true);
+    }
+    owner.credits -= row.cost;
+    (this.neutralized ||= new Map()).set(key(row.type.name), (this.neutralized.get(key(row.type.name)) || 0) + 1);
+    this.signal('STORY_GENERIC', 'hero_neutralized');
+    this.callback(this.scoring, 'Galactic_Neutralized_Event', this.type(row.type), this.object(object));
+    if (human) this.game.audio?.play(ability.val('SFXEvent_Activate', ''));
+    this.neutralizeNotice(object, row, planet);
+    this.abilityLanded(planet, object);
+    this.despawn(object);
+    // Only a hero comes back after Owner_Respawn_Time; any other user of the ability is spent (the Thrawns Revenge
+    // popup activator is spawned anew for each popup, and a respawned one at another planet left the next popup empty).
+    if (this.heroTypes(object.type).length) scheduleHeroRespawn(this.game, mine, planet, object.owner, null, row.ownerTime ?? 0, true);
+    return true;
+  }
+
+  neutralizeNotice(object, row, planet) {
+    const me = key(this.game.me),
+      mine = key(object.owner) === me,
+      theirs = key(row.object.owner) === me;
+    if (!mine && !theirs) return;
+    const hunter = this.heroTypes(object.type)[0] || object.type,
+      hero = row.type,
+      named = t => t.bool('Is_Named_Hero'),
+      name = t => db.t(t.str('Text_ID')) || t.name;
+    const where = db.t(planet.type.str('Text_ID')) || planet.name;
+    let text;
+    if (activeLanguage === 0) {
+      const temporarily = named(hero) ? ' temporarily' : '';
+      text = mine
+        ? `${named(hunter) ? '' : 'Your '}${name(hunter)} has${temporarily} neutralized ${named(hero) ? '' : 'an enemy '}${name(hero)} on ${where}!`
+        : `${named(hero) ? '' : 'Your '}${name(hero)} has been${temporarily} neutralized by ${named(hunter) ? '' : 'an enemy '}${name(hunter)} on ${where}!`;
+    } else {
+      const id = named(hunter)
+          ? `TEXT_${key(hunter.name)}_NEUTRALIZES_${key(hero.name)}`
+          : `TEXT_BOUNTY_HUNTER_NEUTRALIZES_${key(hero.name)}`,
+        line = db.t(id);
+      text = (line && line !== id ? line : db.t('TEXT_GENERIC_NEUTRALIZE_MESSAGE')) + ' ' + where;
+    }
+    this.game.notify?.(text, object.owner);
+  }
+
+  callback(inst, name, ...params) {
+    if (!inst || inst.state !== 'run') return;
+    const fn = this.vm.ref(inst.env, name);
+    if (fn) inst.events.push({ fn, params });
+  }
+
+  ownerPlayer(owner) {
+    return this.player(owner || this.neutralOwner());
+  }
+  neutralOwner() {
+    return [...db.factions.values()].find(t => t.bool('Is_Neutral'))?.name;
+  }
+  scoringCall(name, ...args) {
+    scoringCall(this, name, ...args);
+  }
+  combatDeath(record, planet, owner, killer, paid = true) {
+    if (!record || record.dead) return;
+    if (paid) galacticBounty(this.game, record, planet, owner, killer);
+    const wrapper = this.object(record, planet, owner),
+      object = wrapper.__object;
+    object.finalBlowOwner = killer || this.neutralOwner();
+    this.scoringCall('Galactic_Unit_Destroyed_Event', wrapper, this.player(object.finalBlowOwner));
+    const after = () => {
+      destroyStory(this, record.type, record.carries || record.type, planet);
+      this.game.victory?.heroKilled(record, planet, owner, object.finalBlowOwner);
+    };
+    if (this.deathRound) this.deathRound.push(after);
+    else after();
+    this.objectCache = null;
+    this.reasonCache.clear();
+  }
+  deaths(fn) {
+    if (this.deathRound) return fn();
+    const round = (this.deathRound = []);
+    try {
+      return fn();
+    } finally {
+      this.deathRound = null;
+      for (const after of round) after();
+    }
+  }
+  battleContext(planet, owners) {
+    battleClassSummary(this, planet, owners);
+    return null;
+  }
+  battleFinished(planet, owners, sides, winner, space) {
+    battleStory(this, planet, owners, sides, winner, space);
+  }
+  stationChanged(planet, oldType, newType, killer) {
+    if (oldType === newType) return;
+    planet.finalBlowOwner = killer || this.neutralOwner();
+    if (oldType?.num('Base_Level', planet.spaceLevel || 0) > 0 && (!newType || newType.num('Base_Level', 0) === 0))
+      destroyBaseStory(this, planet);
+    this.scoringCall('Galactic_Starbase_Level_Change', this.planet(planet), this.type(oldType), this.type(newType));
+  }
+  captureBaseCleanup(planet, owner) {
+    if (planet.station && key(planet.stationOwner || planet.owner) !== key(owner)) this.stationChanged(planet, planet.station, null, owner);
+    for (const record of planet.orbitalStructures)
+      if (key(record.owner) !== key(owner)) this.combatDeath(record, planet, record.owner, owner);
+  }
+  planetCaptured(planet, oldOwner) {
+    if (oldOwner === planet.owner) return;
+    ownerCorruption(planet, oldOwner, planet.owner, this.game.galaxy);
+    conquerStory(this, planet);
+    this.scoringCall('Galactic_Planet_Faction_Change', this.planet(planet), this.player(planet.owner), this.player(oldOwner));
+    this.game.victory?.ownershipChanged();
+    this.objectCache = null;
+    this.reasonCache.clear();
+  }
+  reward(e) {
+    if (this.commonReward(e)) return;
+    const game = this.game,
+      p = e.rewards;
+    switch (e.reward) {
+      case '':
+        break;
+      case 'ENABLE_VICTORY':
+        game.victory?.enable(!!parseInt(p[0], 10));
+        break;
+      case 'ENABLE_INVASION': {
+        const planet = p[0] && game.galaxy.planets.find(planet => key(planet.type.name) === key(p[0]));
+        if (planet) planet.invasionEnabled = !p[1] || !!parseInt(p[1], 10);
+        break;
+      }
+      case 'VICTORY':
+        game.victory?.storyVictory(p[0], !!parseInt(p[1], 10));
+        break;
+      case 'FORCE_CLICK_GUI':
+        game.scriptUI?.click(p[0] || '', true);
+        break;
+      case 'ENABLE_EVENT':
+      case 'DISABLE_EVENT':
+        if (key(p[0]) === 'TUTORIAL_CLICK_GUI') game.scriptUI?.enable(p[1] || '', e.reward === 'ENABLE_EVENT');
+        else if (/^(TUTORIAL_|STORY_)/.test(key(p[0]))) {
+          const blocked = (game.blockedEvents ||= new Set());
+          if (e.reward === 'ENABLE_EVENT') blocked.delete(key(p[0]));
+          else blocked.add(key(p[0]));
+        }
+        break;
+      case 'LOCK_CONTROLS':
+        game.controlsLocked = +p[0] !== 0;
+        break;
+      case 'REVEAL_ALL_PLANETS':
+        for (const planet of game.galaxy.planets) planet.revealed = true;
+        for (const v of game.galaxy.visibility?.planets || []) v.discovered = true;
+        break;
+      case 'SET_PLANET_RESTRICTED': {
+        const planet = game.galaxy.planets.find(planet => key(planet.name) === key(p[0]));
+        if (planet && p[1] !== undefined) planet.restricted = !!parseInt(p[1], 10);
+        break;
+      }
+      case 'ENABLE_AUTORESOLVE': {
+        const planet = game.galaxy.planets.find(planet => key(planet.name) === key(p[0]));
+        if (planet) game.pendingBattle?.disable(planet.index, !p[1] || (parseInt(p[1], 10) || 0) !== 0);
+        break;
+      }
+      case 'HIDE_AUTORESOLVE':
+        break;
+      case 'ENABLE_BOUNTY_COLLECTION':
+        this.bountyOn = true;
+        break;
+      case 'DISABLE_BOUNTY_COLLECTION':
+        this.bountyOn = false;
+        break;
+      case 'GIVE_BLACK_MARKET': {
+        const player = game.galaxy.players.find(q => key(q.faction) === key(e.plot.owner || game.me)),
+          item = blackMarketItems().find(i => key(i.name) === key(p[0]));
+        if (player && item && !(player.blackMarket ||= []).some(n => key(n) === key(item.name))) player.blackMarket.push(item.name);
+        break;
+      }
+      case 'RESTRICT_BLACK_MARKET': {
+        const planet = game.galaxy.planets.find(planet => key(planet.name) === key(p[0]));
+        if (planet) planet.marketRestricted = p[1] === undefined || !!(parseInt(p[1], 10) || 0);
+        break;
+      }
+      case 'REMOVE_CORRUPTION': {
+        const planet = game.galaxy.planets.find(planet => key(planet.name) === key(p[0]));
+        if (planet) startRemoval(game, planet, p[1] === undefined ? 10 : +p[1] || 0);
+        break;
+      }
+      case 'RESTRICT_ALL_ABILITIES':
+      case 'RESTRICT_SABOTAGE': {
+        const planet = game.galaxy.planets.find(planet => key(planet.name) === key(p[0]));
+        if (planet)
+          planet[e.reward === 'RESTRICT_SABOTAGE' ? 'sabotageRestricted' : 'abilitiesRestricted'] =
+            p[1] === undefined || !!(parseInt(p[1], 10) || 0);
+        break;
+      }
+      case 'SABOTAGE_STRUCTURE': {
+        const planet = game.galaxy.planets.find(planet => key(planet.name) === key(p[0]));
+        if (planet && p[1]) sabotageReward(game, planet, p[1]);
+        break;
+      }
+      case 'ENABLE_SABOTAGE':
+        game.galaxy.sabotageOff = !(p[0] === undefined || !!(parseInt(p[0], 10) || 0));
+        break;
+      case 'RESTRICT_CORRUPTION': {
+        const planet = game.galaxy.planets.find(planet => key(planet.name) === key(p[0]));
+        if (planet) planet.corruptionRestricted = p[1] === undefined || !!(parseInt(p[1], 10) || 0);
+        break;
+      }
+      case 'ENABLE_GALACTIC_CORRUPTION_HOLOGRAM': {
+        const planet = game.galaxy.planets.find(planet => key(planet.name) === key(p[0]));
+        if (planet) planet.showCorruptionHologram = p[1] === undefined || !!(parseInt(p[1], 10) || 0);
+        break;
+      }
+      case 'FORCE_RESPAWN':
+        if (p[0]) forceHeroRespawn(game, p[0]);
+        break;
+      case 'TRIGGER_AI': {
+        const faction = db.faction(p[1]),
+          player = faction && game.galaxy.players.find(player => key(player.faction) === key(faction.name));
+        const target = p[2] && game.galaxy.planets.find(planet => key(planet.name) === key(p[2]));
+        if (player && p[0] && (!p[2] || target)) {
+          const id = key(player.faction),
+            flags = this.aiFlags.get(id) || new Set();
+          flags.add(key(p[0]) + '|' + key(target?.name));
+          this.aiFlags.set(id, flags);
+        }
+        break;
+      }
+      case 'REMOVE_STORY_GOAL': {
+        const index = this.storyGoals.findIndex(g => g.tag === p[0]);
+        if (index >= 0) this.storyGoals.splice(index, 1);
+        this.game.storyDialog?.refreshSummary();
+        break;
+      }
+      case 'STORY_GOAL_COMPLETED': {
+        const goal = this.storyGoals.find(g => g.tag === p[0]);
+        if (goal) goal.completed = true;
+        this.game.storyDialog?.refreshSummary();
+        break;
+      }
+      case 'SET_TECH_LEVEL': {
+        const player = game.galaxy.players.find(player => key(player.faction) === key(p[0]));
+        if (player) {
+          const level = Math.trunc(+p[1] || 0);
+          player.maxTech = Math.max(player.maxTech, level);
+          raiseTech(game, player.faction, level);
+        }
+        break;
+      }
+      case 'SET_MAX_TECH_LEVEL': {
+        const player = game.galaxy.players.find(player => key(player.faction) === key(p[0]));
+        if (player) player.maxTech = Math.trunc(+p[1] || 0);
+        break;
+      }
+      case 'TUTORIAL_PLAYER':
+      case 'SET_TUTORIAL_PLAYER': {
+        const player = game.galaxy.players.find(player => key(player.faction) === key(p[0]));
+        if (player) player.tutorial = true;
+        break;
+      }
+      case 'SWITCH_CONTROL': {
+        const player = game.galaxy.players.find(player => key(player.faction) === key(p[0]));
+        if (player) {
+          player.ai = p[1];
+          game.ai?.reconcile().catch(error => this.errors.set('AI control', error.message));
+        }
+        break;
+      }
+      case 'SCREEN_TEXT': {
+        const text = {
+          id: p[0],
+          textId: p[0],
+          text: db.t(p[0]),
+          duration: p[1] ? +p[1] : 5,
+          variable: p[2] || '',
+          remove: !!p[3],
+          teletype: !p[4] || +p[4] !== 0,
+          color: p[5] || ''
+        };
+        this.present(() => this.game.showScreenText?.(text));
+        break;
+      }
+      case 'MULTIMEDIA': {
+        if (p[7]) this.speechQueued(p[7]);
+        const q = p.slice();
+        this.present(() => {
+          if (q[0])
+            game.showScreenText?.({
+              id: q[0],
+              textId: q[0],
+              text: db.t(q[0]),
+              duration: q[1] ? +q[1] : 5,
+              variable: q[2] || '',
+              remove: !!q[3],
+              teletype: !q[4] || +q[4] !== 0,
+              color: q[5] || ''
+            });
+          if (q[7]) game.audio?.speech?.replace(q[7]);
+          if (q[8]) game.movies?.play(q[8], !!parseInt(q[9]));
+        });
+        break;
+      }
+      case 'SPEECH':
+        if (p[0]) {
+          const speech = p[0];
+          this.speechQueued(speech);
+          this.present(() => game.audio?.speech?.replace(speech));
+        }
+        break;
+      case 'COMMANDBAR_MOVIE':
+        if (p[0]) {
+          const movie = p[0],
+            loop = !!parseInt(p[1]);
+          this.present(() => game.movies?.play(movie, loop));
+        }
+        break;
+      case 'STOP_COMMANDBAR_MOVIE':
+        this.present(() => game.movies?.stop());
+        break;
+      case 'BUILDABLE_UNIT': {
+        const player = game.galaxy.players.find(q => key(q.faction) === key(e.plot.owner || game.me));
+        if (player)
+          for (const [names, unlock] of [
+            [p[0], true],
+            [p[1], false]
+          ])
+            for (const name of String(names ?? '').trim() ? [String(names).trim()] : []) {
+              const type = db.type(name);
+              if (!type) continue;
+              const n = key(type.name),
+                keep = list => {
+                  player[list] = (player[list] || []).filter(x => key(x) !== n);
+                };
+              if (unlock) {
+                keep('lockedTypes');
+                (player.unlockedTypes ||= []).push(n);
+              } else {
+                keep('unlockedTypes');
+                (player.lockedTypes ||= []).push(n);
+              }
+            }
+        if (player && key(player.faction) === 'REBEL' && player.tech < player.maxTech) {
+          const unlocked = new Set((player.unlockedTypes || []).map(key)),
+            left = [...db.types.values()].some(
+              t =>
+                t.list('Affiliation').some(n => key(n) === key(player.faction)) &&
+                t.num('Tech_Level', 0) <= player.tech &&
+                t.bool('Build_Initially_Locked') &&
+                t.bool('Build_Can_Be_Unlocked_By_Slicer') &&
+                !unlocked.has(key(t.name))
+            );
+          if (!left) raiseTech(game, player.faction, player.tech + 1);
+        }
+        break;
+      }
+      case 'UNIQUE_UNIT':
+      case 'SPAWN_HERO':
+        this.spawnReward(p, e.plot.owner || game.me);
+        break;
+      case 'LOCK_UNIT':
+      case 'ENABLE_BUILDABLE':
+      case 'DISABLE_BUILDABLE': {
+        const owner = db.faction(p[1])?.name || e.plot.owner || game.me;
+        const player = game.galaxy.players.find(q => key(q.faction) === key(owner));
+        if (player)
+          for (const name of split(p[0])) {
+            const type = db.type(name);
+            if (!type) continue;
+            const n = key(type.name),
+              has = list => (player[list] ||= []).some(x => key(x) === n),
+              drop = list => {
+                player[list] = (player[list] || []).filter(x => key(x) !== n);
+              },
+              add = list => {
+                if (!has(list)) player[list].push(n);
+              };
+            if (e.reward === 'LOCK_UNIT') add('lockedTypes');
+            else if (e.reward === 'DISABLE_BUILDABLE') add('disabledTypes');
+            else drop('disabledTypes');
+          }
+        break;
+      }
+      case 'PLANET_FACTION': {
+        const planet = p[0] && game.galaxy.planets.find(q => key(q.type.name) === key(p[0]) || key(q.name) === key(p[0])),
+          faction = db.faction(p[1])?.name;
+        if (planet && faction && !planet.background) {
+          const old = planetFactionChange(game, planet, faction);
+          if (old !== planet.owner) {
+            game.ai?.invalidate?.();
+            this.planetCaptured(planet, old);
+            game.galacticBattleChanged?.();
+          }
+        }
+        break;
+      }
+      case 'SET_TUTORIAL_PLAYER':
+        game.tutorialPlayer = +p[0] !== 0;
+        break;
+      case 'PAUSE_GALACTIC':
+        if (game.setup?.net) game.scriptPause?.(true);
+        else if (game.pauseGalactic) game.pauseGalactic(true);
+        else game.paused = true;
+        break;
+      case 'UNPAUSE_GALACTIC':
+        if (game.setup?.net) game.scriptPause?.(false);
+        else if (game.pauseGalactic) game.pauseGalactic(false);
+        else game.paused = false;
+        break;
+      case 'PAUSE_GALACTIC_GAME': {
+        const on = !String(p[0] ?? '').length || (parseInt(p[0], 10) || 0) !== 0;
+        if (game.setup?.net) game.scriptPause?.(on);
+        else if (game.pauseGalactic) game.pauseGalactic(on);
+        else game.paused = on;
+        break;
+      }
+      case 'LINK_TACTICAL':
+        if (!game.queueLinkedTactical?.(p, e.plot?.owner))
+          this.errors.set(e.name, 'LINK_TACTICAL request rejected: invalid parameters or a transition is already queued');
+        break;
+      case 'LOAD_CAMPAIGN': {
+        const factions = [...db.factions.values()],
+          faction = factions[+p[1]];
+        this.loadRequest = {
+          mode: 'galactic',
+          campaign: p[0],
+          faction: faction?.name,
+          difficulty: ['easy', 'medium', 'hard'][+p[2]] || 'medium',
+          options: {
+            groundAutoResolve: !!game.galaxy?.groundAutoResolve,
+            ...(game.galaxy?.randomEvents !== undefined ? { randomEvents: !!game.galaxy.randomEvents } : {})
+          },
+          ...(p[3] != null && p[3] !== '' && +p[3] >= 0 && +p[3] < 6 ? { startingTechLevel: +p[3] } : {})
+        };
+        break;
+      }
+      default:
+        if (!galacticStoryReward(this, e)) this.unsupported('Reward.' + e.reward);
+    }
+  }
+
+  invokeStoryCallback(inst, name) {
+    if (inst.env == null) return;
+    const before = this.current;
+    this.current = inst;
+    try {
+      const result = this.vm.call(inst.env, 'Story_Event_Trigger', name);
+      if (!result.ok && !result.missing) this.errors.set(inst.name, result.error);
+    } finally {
+      this.current = before;
+    }
+  }
+
+  environment(inst, extra) {
+    const vm = this.vm,
+      localValues = () => inst.running?.values || inst.values;
+    const killThread = id => {
+      const thread = inst.threads.find(t => t.id === id);
+      if (thread && thread !== inst.running) {
+        vm.free(thread.ref);
+        inst.threads = inst.threads.filter(t => t !== thread);
+      }
+    };
+    const killAll = () => {
+      for (const thread of inst.threads) if (thread !== inst.running) vm.free(thread.ref);
+      inst.threads = inst.threads.filter(t => t === inst.running);
+    };
+    const values = {
+      Script: {
+        __wrap: true,
+        __name: inst.name,
+        Get_Name: () => inst.name,
+        Debug_Should_Issue_Event_Alert: () => false,
+        __missing: this.absent('Script')
+      },
+      ThreadValue: {
+        __wrap: true,
+        __name: 'ThreadValue',
+        __call: n => localValues().get(String(n)),
+        Get: n => localValues().get(String(n)),
+        Set: (n, v) => localValues().set(String(n), v),
+        Reset: () => localValues().clear()
+      },
+      GetEvent: {
+        __wrap: true,
+        __name: 'GetEvent',
+        Reset: () => {
+          inst.events.length = 0;
+        },
+        __call: () => {
+          const e = inst.events.shift();
+          inst.params = e?.params;
+          return e?.fn;
+        },
+        Params: () => inst.params
+      },
+      Create_Thread: {
+        __wrap: true,
+        __name: 'Create_Thread',
+        __call: (name, arg) => {
+          const thread = vm.thread(inst.env, String(name));
+          if (!thread) return -1;
+          thread.id = inst.threadIds = Math.max(inst.threadIds || 0, inst.threads.length) + 1;
+          thread.arg = arg;
+          thread.values = new Map();
+          inst.threads.push(thread);
+          return thread.id;
+        },
+        Is_Thread_Active: id => inst.threads.some(t => t.id === id),
+        Kill: id => killThread(id),
+        Kill_All: () => killAll(),
+        Get_Current_ID: () => inst.running?.id ?? 0
+      },
+      Thread: {
+        __wrap: true,
+        __name: 'Thread',
+        Kill: id => killThread(id),
+        Kill_All: () => killAll(),
+        Get_Current_ID: () => inst.running?.id ?? 0,
+        Is_Thread_Active: id => inst.threads.some(t => t.id === id)
+      }
+    };
+    if (extra) Object.assign(values, extra);
+    for (const k of Object.keys(values))
+      if (values[k] && values[k].__wrap) {
+        values[k].__inst = inst;
+        values[k].__hostName = k;
+      }
+    inst.hostValues = values;
+    const env = vm.environment(values),
+      index = this.instances.indexOf(inst),
+      object = this.persist.refValue(env).value,
+      info = vm.envInfo.get(object);
+    const owner =
+      index >= 0
+        ? ['env', 'loaded', index]
+        : inst.plan && inst.id !== undefined
+          ? ['penv', 'ploaded', inst.id]
+          : inst.oid !== undefined
+            ? ['oenv', 'oloaded', inst.oid]
+            : null;
+    if (owner) {
+      this.envOwners.set(object, { kind: owner[0], i: owner[2] });
+      if (info) this.envOwners.set(info.loaded, { kind: owner[1], i: owner[2] });
+    }
+    return env;
+  }
+
+  start(inst) {
+    const src = this.source(inst.key);
+    if (src === undefined) return;
+    if (src === null) {
+      this.errors.set(inst.name, 'Lua script was not found');
+      inst.state = 'over';
+      return;
+    }
+    const vm = this.vm;
+    inst.tags = inst.history.slice();
+    inst.env = this.environment(inst);
+    inst.values.clear();
+    inst.exit = false;
+    inst.starts++;
+    this.current = inst;
+    try {
+      const error = vm.run(src, inst.name, inst.env);
+      if (error) throw new Error(error);
+      const definitions = vm.call(inst.env, 'Base_Definitions');
+      if (!definitions.ok && !definitions.missing) throw new Error(definitions.error);
+      if (inst.objectWrapper) vm.set(inst.env, 'Object', inst.objectWrapper);
+      for (const [name, args] of inst.initialCallbacks || []) {
+        const fn = vm.ref(inst.env, name);
+        if (fn) inst.events.push({ fn, params: args, release: true });
+      }
+      inst.thread = vm.thread(inst.env, 'main');
+      inst.rate = Math.max(1 / 30, +vm.read(inst.env, 'ServiceRate') || 0.2);
+      inst.state = 'run';
+      inst.initialized = true;
+    } catch (error) {
+      this.drop(inst);
+      if (String(error.message).includes('@@need')) {
+        inst.needs.push(String(error.message).match(/@@need ([^\r\n]+)/)?.[1]);
+        inst.state = 'new';
+      } else {
+        this.errors.set(inst.name, error.message);
+        inst.state = 'over';
+      }
+    } finally {
+      this.current = null;
+    }
+  }
+
+  service(inst) {
+    if (inst.state !== 'run') return;
+    const vm = this.vm;
+    this.current = inst;
+    try {
+      const r = inst.thread ? vm.resume(inst.thread) : { done: false };
+      if (r.error) throw new Error(r.error);
+      for (const thread of inst.threads.slice()) {
+        inst.running = thread;
+        const result = vm.resume(thread, thread.arg);
+        inst.running = null;
+        if (result.error) throw new Error(result.error);
+        if (result.done || result.value === false) {
+          vm.free(thread.ref);
+          inst.threads.splice(inst.threads.indexOf(thread), 1);
+        }
+      }
+      if (inst.exit || r.done || r.value === false) {
+        this.drop(inst);
+        inst.state = 'over';
+      }
+    } catch (error) {
+      this.drop(inst);
+      if (String(error.message).includes('@@need')) {
+        const module = String(error.message).match(/@@need ([^\r\n]+)/)?.[1];
+        inst.needs.push(module);
+        this.errors.set(
+          inst.name,
+          'Runtime module was not prefetched: ' + module + '. Script stopped to prevent replaying campaign actions.\n' + error.message
+        );
+      } else this.errors.set(inst.name, error.message);
+      inst.state = 'over';
+    } finally {
+      this.current = null;
+      inst.running = null;
+    }
+  }
+
+  update(dt = 0, force = false, serviceDt = dt) {
+    if (this.disposed || this.running) return;
+    this.time += Math.max(0, +dt || 0);
+    this.serviceTime = (this.serviceTime ?? 0) + Math.max(0, +serviceDt || 0);
+    const tick = Math.floor(this.serviceTime * 30 + 1e-6),
+      service = force || tick !== this.lastLogicTick;
+    this.lastLogicTick = tick;
+    this.running = true;
+    if (this.speechDone?.length) {
+      const done = this.speechDone.splice(0);
+      for (const n of done) this.signal('STORY_SPEECH_DONE', n);
+    }
+    if (service) {
+      this.objectCache = null;
+      this.reasonCache.clear();
+    }
+    // modeSuspended follows each peer's own battle window; in a net game hold on the lockstep battle state instead
+    const suspended = this.game.net ? !!this.game.busy : this.game.modeSuspended;
+    try {
+      if (service && !this.game.paused && !suspended) this.replayDelayed();
+      if (service) this.pollEvents(false, 'elapsed');
+      if (service && !this.suspended)
+        for (const inst of this.instances) {
+          if (inst.state === 'new') {
+            if (!this.pending.size) this.start(inst);
+          }
+          if (inst.state === 'run' && (force || this.serviceTime >= inst.next)) {
+            inst.next = this.serviceTime + inst.rate;
+            if (inst.side) this.pruneLedger(inst);
+            this.service(inst);
+          }
+        }
+      if (service && !this.suspended && !this.game.paused && !suspended) this.serviceObjectScripts(force);
+      if (service && this.eventTypes.get('STORY_BEGIN_ERA')?.length)
+        this.signalEra(Math.max(0, ...this.game.galaxy.players.map(p => p.tech || 0)));
+      if (this.techPending) {
+        this.techPending = false;
+        for (const p of this.game.galaxy.players) this.signalTech(p.faction, p.tech);
+      }
+      if (this.game.galaxy) this.game.galaxy.storyCreditChange = this.creditHook ||= (owner, credits) => this.signalCredits(owner, credits);
+      this.pollEvents(!service, 'late');
+    } finally {
+      this.running = false;
+    }
+    if (this.loadRequest) {
+      const request = this.loadRequest;
+      this.loadRequest = null;
+      this.game.onLoadCampaign?.(request);
+    }
+  }
+
+  // A net game must reach the same story state on every peer before lockstep starts, so it waits for slow
+  // script loads and bounds the warm-up by passes instead of wall-clock time.
+  warmBudget(timeout) {
+    if (this.game.setup?.net) {
+      let passes = WARM_PASSES;
+      return () => passes-- > 0;
+    }
+    const start = performance.now();
+    return () => performance.now() - start < timeout;
+  }
+  async warmInstance(inst, timeout = 12000) {
+    const more = this.warmBudget(timeout);
+    while (inst.state === 'new' && more()) {
+      if (this.pending.size) await Promise.all([...this.pending.values()]);
+      else this.start(inst);
+    }
+  }
+  async warm(timeout = 12000) {
+    const more = this.warmBudget(timeout);
+    while (!this.disposed && more()) {
+      if (this.pending.size) await Promise.all([...this.pending.values()]);
+      this.update(0, true);
+      if (
+        !this.pending.size &&
+        this.instances.every(i => i.state !== 'new') &&
+        this.instances.every(i => !i.tags.length && !i.events.length)
+      ) {
+        this.update(0, true);
+        break;
+      }
+    }
+  }
+  objectScriptHolders() {
+    const g = this.game.galaxy,
+      out = [],
+      members = [];
+    if (!g?.planets) return out;
+    const visit = (record, planet, owner) => {
+      if (record.dead) return;
+      if (objectScriptName(record.type)) out.push([record, planet, owner]);
+      const holder = record.carries || record.type;
+      if (holder && memberNames(holder).scripted)
+        for (const member of this.membersOf(record))
+          if (!member.dead && objectScriptName(member.type)) members.push([member, planet, owner]);
+    };
+    for (const p of g.planets)
+      for (const list of [p.groundStructures, p.orbitalStructures, p.garrison])
+        for (const record of list || []) visit(record, p, record.owner || p.owner);
+    for (const fleet of g.fleets || []) {
+      const planet = fleet.leg ? null : g.planets[fleet.planet];
+      for (const record of fleet.units) visit(record, planet, fleet.owner);
+    }
+    for (const entry of members) out.push(entry);
+    return out;
+  }
+
+  membersOf(record) {
+    const holder = record.carries || record.type,
+      names = holder ? memberNames(holder) : [];
+    if (!names.length) return [];
+    let members = (this.memberCache ||= new WeakMap()).get(record);
+    if (!members || members.holder !== holder) {
+      members = names
+        .map(n => db.type(n))
+        .filter(Boolean)
+        .map(type => ({ type, memberOf: record, dead: false }));
+      members.holder = holder;
+      this.memberCache.set(record, members);
+    }
+    for (const m of members) m.owner = record.owner;
+    return members;
+  }
+
+  serviceObjectScripts(force = false) {
+    this.objectScripts ||= new Map();
+    const live = new Set();
+    for (const [record, planet, owner] of this.objectScriptHolders()) {
+      const name = objectScriptName(record.type);
+      live.add(record);
+      const known = this.objectScripts.get(record);
+      if (known !== undefined) {
+        if (known) this.object(record, planet || undefined, owner);
+        continue;
+      }
+      const src = this.source(moduleKey(name));
+      if (src === undefined) continue;
+      if (!src || !runsInGalaxy(src)) {
+        this.objectScripts.set(record, null);
+        continue;
+      }
+      const inst = {
+        oid: (this.objectSeq = (this.objectSeq || 0) + 1),
+        name,
+        key: moduleKey(name),
+        object: record,
+        state: 'new',
+        env: null,
+        thread: null,
+        events: [],
+        tags: [],
+        history: [],
+        values: new Map(),
+        threads: [],
+        next: 0,
+        exit: false,
+        initialized: false,
+        starts: 0,
+        needs: []
+      };
+      inst.objectWrapper = this.object(record, planet || undefined, owner);
+      this.objectScripts.set(record, inst);
+    }
+    for (const [record, inst] of this.objectScripts) {
+      if (live.has(record)) continue;
+      if (inst) this.drop(inst);
+      this.objectScripts.delete(record);
+    }
+    for (const inst of [...this.objectScripts.values()]) {
+      if (!inst) continue;
+      if (inst.state === 'new' && !this.pending.size) this.start(inst);
+      if (inst.state === 'run' && (force || this.serviceTime >= inst.next)) {
+        inst.next = this.serviceTime + inst.rate;
+        this.service(inst);
+      }
+      if (inst.state === 'over') this.objectScripts.set(inst.object, null);
+    }
+  }
+
+  drop(inst) {
+    if (inst.trigger) {
+      this.vm.free(inst.trigger);
+      inst.trigger = null;
+    }
+    if (inst.thread) {
+      this.vm.free(inst.thread.ref);
+      inst.thread = null;
+    }
+    for (const thread of inst.threads) this.vm.free(thread.ref);
+    inst.threads.length = 0;
+    if (inst.env != null) {
+      this.vm.free(inst.env);
+      inst.env = null;
+    }
+  }
+  report() {
+    return {
+      instances: this.instances.map(i => ({ name: i.name, state: i.state })),
+      errors: Object.fromEntries(this.errors),
+      missing: Object.fromEntries(this.missing)
+    };
+  }
+  dispose() {
+    this.disposed = true;
+    this.popup.close();
+    for (const inst of this.instances) this.drop(inst);
+    for (const inst of this.objectScripts?.values() || []) if (inst) this.drop(inst);
+    this.objectScripts?.clear();
+  }
+}

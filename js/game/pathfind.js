@@ -1,0 +1,603 @@
+import { diag } from '../diag.js';
+import { db } from '../gamedata.js';
+import { PathCore, MOVING, STILL, SCELL, loadPathWasm, searchBudget } from './pathcore.js';
+import { unitHash } from './desyncreport.js';
+
+const LAYER_BITS = { CORVETTE: 1, FRIGATE: 2, CAPITAL: 4, SUPERCAPITAL: 8 };
+export const ASTEROID_LAYERS = new Set([2, 4, 8]);
+export const ALL_LAYERS = 15;
+export function layerMask(type) {
+  let m = 0;
+  for (const tok of type
+    .str('Space_Layer')
+    .toUpperCase()
+    .split(/[|,\s]+/))
+    m |= LAYER_BITS[tok] || 0;
+  return m || ALL_LAYERS;
+}
+
+const TAU = Math.PI * 2;
+const wrap = a => {
+  a %= TAU;
+  return a > Math.PI ? a - TAU : a < -Math.PI ? a + TAU : a;
+};
+const SEARCH_MS = 6;
+const STEP_MS = 4;
+const STEP_SEARCHES = 6;
+const MOVING_GOAL_REPLAN = 150;
+const BATCH_DELAY = 20;
+const BATCH_MAX = 8;
+const RETRY = 2;
+const LATE_MS = 3000;
+const newRouteThread = () => {
+  if (typeof Worker !== 'undefined' && !globalThis.SWR_PAGE_ROUTES)
+    return new Worker(new URL('./pathworker.js', import.meta.url), { type: 'module' });
+  if (typeof globalThis.SWR_SPAWN_ROUTE !== 'function') throw new Error('no route thread');
+  const channel = new MessageChannel();
+  globalThis.SWR_SPAWN_ROUTE(channel.port2);
+  channel.port1.terminate = () => channel.port1.close();
+  return channel.port1;
+};
+const routeThreads = () => Math.min(4, Math.max(2, Math.floor((globalThis.navigator?.hardwareConcurrency || 4) / 3)));
+
+export class Pathfinder extends PathCore {
+  constructor(world) {
+    const c = db.constants,
+      n = (k, d) => c.num(k, d);
+    super(
+      world,
+      {
+        maxExp: n('SpacePathfindMaxExpansions', 3500),
+        coef: n('CurrentPathCostCoefficientSpace', 0.66),
+        minObs: n('MinObstacleCostSpace', 15),
+        xy: n('XYExpansionDistanceSpace', 300),
+        rots: n('MaxRotationsSpace', 24),
+        tries: Math.max(1, n('SpacePathingTries', 6)),
+        expGrow: n('SpacePathFailureMaxExpansionsCoefficient', 1.7),
+        rotInc: n('SpacePathFailureRotationExpansionIncrement', 0.5),
+        fwdInc: n('SpacePathFailureForwardExpansionIncrement', 0.5),
+        occR: n('OccupationRadiusCoefficientSpace', 1.2),
+        staticBonus: n('SpaceStaticObstacleAvoidanceBonusDistance', 0),
+        waitCost: n('WaitOperatorCostCoefficient', 0.8),
+        waitDist: n('WaitOperatorBaseFrameTime', 100) * n('WaitOperatorSpeedCoefficient', 0.2),
+        slowK: n('WaitOperatorSpeedCoefficient', 0.2),
+        cutK: n('SpacePathFailureDistanceCutoffCoefficient', 0.25),
+        offMap: n('OffMapCostPenalty', 20),
+        horizon: (n('SpaceObjectTrackingInterval', 90) / 30) * n('SpaceObjectTrackingTreeCount', 45),
+        alignK: n('SpecialAlignedOperatorBonus', 0.6),
+        matchFace: (n('MatchFacingDeltaSpace', 10) * Math.PI) / 180,
+        pen180: n('FinalFacing180Penalty', 1.5)
+      },
+      Math.max(10, n('DestinationSearchRadiusIncrementSpace', 50))
+    );
+    this.tracksAt = -1;
+    this.trackBy = new Map();
+    this.version = 0;
+    this.structs = -1;
+    this.searchMs = SEARCH_MS;
+    this.stepMs = STEP_MS;
+    this.stepStates = 0;
+    this.note = name => diag.note(name);
+    this.worker = null;
+    const noWasm = typeof location !== 'undefined' && /[?&]nowasm/.test(location.search);
+    this.wasmReady = noWasm
+      ? Promise.resolve(null)
+      : loadPathWasm(new URL('./pathsearch.wasm', import.meta.url)).then(w => {
+          this.wasm = w;
+          return w;
+        });
+    this.asked = new Map();
+    this.rid = 0;
+    if ((typeof Worker !== 'undefined' || typeof globalThis.SWR_SPAWN_ROUTE === 'function') && !(typeof location !== 'undefined' && /[?&]pathsync\b/.test(location.search))) {
+      try {
+        const wk = newRouteThread();
+        wk.postMessage({ kind: 'init', K: this.K, ringStep: this.ringStep, noWasm: noWasm });
+        wk.onmessage = e => {
+          if (e.data.kind === 'wasm') this.workerWasm = e.data.ok;
+          else this.answer(e.data);
+        };
+        wk.onerror = e => {
+          console.warn('route thread', e.message || e);
+          this.worker = null;
+        };
+        this.worker = wk;
+      } catch (e) {
+        this.worker = null;
+      }
+    }
+  }
+
+  async deterministic() {
+    this.fixed = true;
+    this.asked.clear();
+    this.searchMs = Infinity;
+    this.stepNo = 0;
+    this.bid = 0;
+    this.batch = [];
+    this.due = new Map();
+    this.arrived = new Map();
+    this.sent = new Map();
+    await this.wasmReady;
+    if (!this.worker) {
+      this.expBudget = searchBudget(this.K);
+      return;
+    }
+    const noWasm = typeof location !== 'undefined' && /[?&]nowasm/.test(location.search),
+      wasmOf = (wk, known) =>
+        known !== undefined || noWasm
+          ? Promise.resolve(noWasm ? false : known)
+          : new Promise(r => {
+              const was = wk.onmessage;
+              wk.onmessage = e => {
+                was?.(e);
+                if (e.data.kind === 'wasm') r(!!e.data.ok);
+              };
+              setTimeout(() => r(undefined), 10000);
+            });
+    const extra = [];
+    for (let i = 1; i < routeThreads(); i++) {
+      try {
+        const wk = newRouteThread();
+        wk.postMessage({ kind: 'init', K: this.K, ringStep: this.ringStep, noWasm });
+        extra.push(wk);
+      } catch {
+        break;
+      }
+    }
+    const [own, ...others] = await Promise.all([wasmOf(this.worker, this.workerWasm), ...extra.map(wk => wasmOf(wk))]);
+    if (own !== undefined) this.workerWasm = own;
+    this.pool = [this.worker];
+    extra.forEach((wk, i) => (others[i] === own ? this.pool.push(wk) : wk.terminate()));
+    for (const wk of this.pool) {
+      wk.onmessage = e => {
+        if (e.data.kind === 'batch') {
+          // a batch sent again after a lost answer may come back twice; the first answer counts
+          if (!this.sent.delete(e.data.bid)) return;
+          this.arrived.set(e.data.bid, e.data.answers);
+          this.onArrive?.();
+        }
+      };
+      wk.onerror = e => console.error('route thread', e.message || e);
+      wk.postMessage({ kind: 'fixed' });
+    }
+  }
+
+  stop() {
+    for (const wk of new Set([this.worker, ...(this.pool || [])])) wk?.terminate();
+  }
+
+  ready() {
+    if (!this.fixed || !this.worker) return true;
+    const bid = this.due.get(this.stepNo + 1);
+    if (bid === undefined || this.arrived.has(bid)) return true;
+    this.watchLate(bid);
+    return false;
+  }
+
+  // A step waits for its route batch. If the answer is lost (a route thread that died or dropped it), the same batch
+  // goes to the next route thread after a few seconds. Answers depend only on the batch, so this cannot change the
+  // battle or split lockstep peers; before, the battle stopped for good without a word.
+  watchLate(bid) {
+    if (this.lateTimer) return;
+    this.lateTimer = setTimeout(() => {
+      this.lateTimer = null;
+      const s = this.sent.get(bid);
+      if (!s || this.arrived.has(bid)) return;
+      const pool = this.pool || [this.worker];
+      s.thread = (s.thread + 1) % pool.length;
+      s.tries++;
+      console.warn('route planning: batch ' + bid + ' had no answer after ' + s.tries * LATE_MS + ' ms, sent again to route thread ' + s.thread);
+      pool[s.thread].postMessage(s.msg);
+      this.onArrive?.();
+    }, LATE_MS);
+  }
+
+  flush() {
+    if (!this.fixed || !this.worker || !this.batch.length) return;
+    const bid = ++this.bid;
+    this.due.set(this.stepNo + BATCH_DELAY, bid);
+    const pool = this.pool || [this.worker],
+      msg = { kind: 'batch', bid, world: this.snapshot(), finds: this.batch },
+      thread = bid % pool.length;
+    this.sent.set(bid, { msg, thread, tries: 0 });
+    pool[thread].postMessage(msg);
+    this.batch = [];
+  }
+
+  sendWorld() {
+    const t = this.world.time;
+    if (this.sentAt === t) return;
+    this.sentAt = t;
+    this.worker.postMessage(this.snapshot());
+  }
+  snapshot() {
+    const w = this.world,
+      t = w.time;
+    return {
+      kind: 'world',
+      time: t,
+      min: { x: w.min.x, y: w.min.y },
+      max: { x: w.max.x, y: w.max.y },
+      scell: SCELL,
+      fields: w.fields.map(f => ({ x: f.x, y: f.y, r: f.r, asteroid: !!f.asteroid, ion: !!f.ion })),
+      still: this.still.map(e => ({ id: e.o.id, x: e.x, y: e.y, dx: e.dx, dy: e.dy, ext: e.ext, layer: e.layer, structure: e.structure })),
+      tracks: this.tracking().map(r => ({
+        id: r.o.id,
+        ext: r.ext,
+        layer: r.layer,
+        ts: r.ts,
+        xs: r.xs,
+        ys: r.ys,
+        minx: r.minx,
+        maxx: r.maxx,
+        miny: r.miny,
+        maxy: r.maxy,
+        hx: r.hx,
+        hy: r.hy
+      }))
+    };
+  }
+
+  ask(u, goal, face) {
+    const t = this.world.time,
+      a = this.asked.get(u.id);
+    if (a && a.gx === goal.x && a.gy === goal.y && a.face === face && (t - a.at < 2 || this.fixed)) return;
+    if (this.fixed && this.batch.length >= BATCH_MAX) return;
+    if (!this.fixed) this.sendWorld();
+    const rid = ++this.rid;
+    this.asked.set(u.id, { rid, u, gx: goal.x, gy: goal.y, face, ver: this.version, order: u.order, at: t });
+    (this.fixed ? m => this.batch.push(m) : m => this.worker.postMessage(m))({
+      kind: 'find',
+      rid,
+      gx: goal.x,
+      gy: goal.y,
+      face,
+      ship: {
+        id: u.id,
+        x: u.x,
+        y: u.y,
+        heading: u.heading,
+        speed: u.speed,
+        maxSpeed: u.maxSpeed,
+        turnRate: u.turnRate,
+        accel: u.accel,
+        radius: u.radius,
+        layer: u.layer,
+        ext: this.ext(u),
+        asteroidDamage: !!u.asteroidDamage && !((u.order?.through | 0) & 4),
+        shielded: (u.maxShield || 0) > 0 && !((u.order?.through | 0) & 8)
+      }
+    });
+  }
+
+  answer(m) {
+    const a = this.asked.get(m.id);
+    if (!a || a.rid !== m.rid) return;
+    this.asked.delete(m.id);
+    const u = a.u;
+    if (u.dead) return;
+    const t = this.world.time;
+    if (m.deferred) {
+      if (u.route) u.route.check = u.route.again = t;
+      return;
+    }
+    const pts = m.pts,
+      failed = !!pts && !pts.length;
+    if (failed && this.holdOld(u, t)) return;
+    const r = (u.route = {
+      gx: a.gx,
+      gy: a.gy,
+      face: a.face,
+      ver: a.ver,
+      order: a.order,
+      pts,
+      i: 0,
+      wp: { x: 0, y: 0, via: true, speed: undefined },
+      check: t + (failed ? RETRY : 1 + (u.id % 7) * 0.05),
+      again: t + (failed ? RETRY : 0.5)
+    });
+    if (pts) while (r.i < pts.length - 1 && !pts[r.i].turn && pts[r.i].t <= t) r.i++;
+  }
+
+  sync() {
+    if (this.fixed && this.worker) {
+      const bid = this.due.get(++this.stepNo);
+      if (bid !== undefined) {
+        this.due.delete(this.stepNo);
+        for (const m of this.arrived.get(bid) || []) {
+          const L = (this.routeLog ||= []),
+            p = m.pts;
+          L.push([
+            this.stepNo,
+            m.id,
+            p ? p.length : -1,
+            p && p.length ? unitHash([p[p.length - 1].x, p[p.length - 1].y, p[0].x, p[0].y]) : 0
+          ]);
+          if (L.length > 400) L.splice(0, L.length - 300);
+          this.answer(m);
+        }
+        this.arrived.delete(bid);
+      }
+    }
+    const still = this.still,
+      cells = this.cells;
+    still.length = 0;
+    for (const l of cells.values()) l.length = 0;
+    let v = 0;
+    for (const o of this.world.solid) {
+      if (o.dead || o.hyper || !(o.isStructure || o.speed < 2)) continue;
+      if (o.isStructure) v = (v * 31 + o.id + 1) | 0;
+      const ext = this.ext(o),
+        off = o.isStructure ? (o.pathOff ??= this.offsetOf(o)) : null,
+        h = o.heading || 0,
+        e = {
+          o,
+          x: off ? o.x + Math.cos(h) * off[0] - Math.sin(h) * off[1] : o.x,
+          y: off ? o.y + Math.sin(h) * off[0] + Math.cos(h) * off[1] : o.y,
+          dx: Math.cos(o.heading || 0),
+          dy: Math.sin(o.heading || 0),
+          ext,
+          layer: o.layer,
+          structure: !!o.isStructure
+        };
+      still.push(e);
+      const r = ext.r,
+        x0 = Math.floor((e.x - r) / SCELL),
+        x1 = Math.floor((e.x + r) / SCELL),
+        y0 = Math.floor((e.y - r) / SCELL),
+        y1 = Math.floor((e.y + r) / SCELL);
+      for (let ix = x0; ix <= x1; ix++)
+        for (let iy = y0; iy <= y1; iy++) {
+          const k = ix * 65536 + iy;
+          let l = cells.get(k);
+          if (!l) cells.set(k, (l = []));
+          l.push(e);
+        }
+    }
+    if (v !== this.structs) {
+      this.structs = v;
+      this.version++;
+    }
+  }
+
+  offsetOf(o) {
+    const v = o.type
+      .str('Space_Obstacle_Offset')
+      .split(/[\s,]+/)
+      .map(Number)
+      .filter(Number.isFinite);
+    const s = o.scale || o.type.num('Scale_Factor', 1) || 1;
+    return v.length >= 2 && (v[0] || v[1]) ? [v[0] * s, v[1] * s] : null;
+  }
+
+  tracking() {
+    const w = this.world;
+    if (w.time - this.tracksAt <= 0.33 && w.time >= this.tracksAt) return this.tracks;
+    this.tracksAt = w.time;
+    const tracks = this.tracks,
+      now = w.time,
+      H = this.K.horizon;
+    tracks.length = 0;
+    this.trackBy.clear();
+    for (const o of w.solid) {
+      if (o.isStructure || o.dead || o.hyper || o.speed < 2) continue;
+      const ts = [now],
+        xs = [o.x],
+        ys = [o.y],
+        r = o.route,
+        v = Math.max(o.speed, (o.maxSpeed || 40) * 0.5);
+      if (r && r.pts)
+        for (let i = r.i; i < r.pts.length; i++) {
+          const p = r.pts[i],
+            t = Math.max(
+              ts[ts.length - 1] + 0.01,
+              p.t ?? ts[ts.length - 1] + Math.hypot(p.x - xs[xs.length - 1], p.y - ys[ys.length - 1]) / v
+            );
+          ts.push(t);
+          xs.push(p.x);
+          ys.push(p.y);
+        }
+      else {
+        const ord = o.order,
+          to = r
+            ? { x: r.gx, y: r.gy }
+            : ord && ord.x !== undefined
+              ? ord
+              : { x: o.x + Math.cos(o.heading) * v * H, y: o.y + Math.sin(o.heading) * v * H };
+        ts.push(now + Math.hypot(to.x - o.x, to.y - o.y) / v);
+        xs.push(to.x);
+        ys.push(to.y);
+      }
+      const ext = this.ext(o);
+      let minx = Infinity,
+        miny = Infinity,
+        maxx = -Infinity,
+        maxy = -Infinity;
+      for (let i = 0; i < xs.length; i++) {
+        minx = Math.min(minx, xs[i]);
+        maxx = Math.max(maxx, xs[i]);
+        miny = Math.min(miny, ys[i]);
+        maxy = Math.max(maxy, ys[i]);
+      }
+      const k = {
+        o,
+        ext,
+        layer: o.layer,
+        ts,
+        xs,
+        ys,
+        minx: minx - ext.r,
+        maxx: maxx + ext.r,
+        miny: miny - ext.r,
+        maxy: maxy + ext.r,
+        hx: Math.cos(o.heading),
+        hy: Math.sin(o.heading)
+      };
+      tracks.push(k);
+      this.trackBy.set(o, k);
+    }
+    return tracks;
+  }
+
+  trackOf(o) {
+    this.tracking();
+    return this.trackBy.get(o) || null;
+  }
+
+  next(u, goal, park = false, face = undefined, chaseDistance = 0) {
+    const t = this.world.time;
+    let r = u.route;
+    if (park && (t >= (u.slotCheck || 0) || t < (u.slotCheck || 0) - 2 || u.slotX !== goal.x || u.slotY !== goal.y)) {
+      u.slotCheck = t + 1 + (u.id % 7) * 0.05;
+      u.slotX = goal.x;
+      u.slotY = goal.y;
+      const end = this.slot(u, goal.x, goal.y);
+      if (end) end.via = false;
+      u.slotAt = end;
+    }
+    const end = park ? u.slotAt : null;
+    if (end) {
+      const wp = this.next(u, end, false, face, chaseDistance);
+      if (u.route) u.route.end = end;
+      return wp || end;
+    }
+    const replanDistance = Math.max(MOVING_GOAL_REPLAN, chaseDistance),
+      moved = r && ((r.gx - goal.x) ** 2 + (r.gy - goal.y) ** 2 > replanDistance * replanDistance || r.face !== face);
+    if (!r || r.ver !== this.version || (moved && t >= r.again) || t >= r.check) {
+      const keep = r && r.ver === this.version && !moved && !(r.pts && !r.pts.length) && this.stillGood(u, r, goal);
+      if (this.stepAt !== t) {
+        this.stepAt = t;
+        this.spent = 0;
+        this.stepStates = 0;
+      }
+      if (!keep && this.worker) {
+        this.ask(u, goal, face);
+        if (r) {
+          r.check = t + 0.05;
+          r.again = t + 0.05;
+        } else return null;
+      } else if (!keep && (this.fixed ? this.spent >= STEP_SEARCHES || this.stepStates >= this.expBudget : this.spent >= this.stepMs)) {
+        if (r) r.check = t + 0.05;
+        else return null;
+      } else {
+        let held = false;
+        if (!keep) {
+          const t0 = this.fixed ? 0 : performance.now(),
+            pts = this.find(u, goal.x, goal.y, face);
+          this.spent += this.fixed ? 1 : performance.now() - t0;
+          this.stepStates += this.statesUsed;
+          held = !!pts && !pts.length && this.holdOld(u, t);
+          if (held) r = u.route;
+          else
+            r = u.route = {
+              gx: goal.x,
+              gy: goal.y,
+              face,
+              ver: this.version,
+              order: u.order,
+              pts,
+              i: 0,
+              wp: { x: 0, y: 0, via: true, speed: undefined }
+            };
+        }
+        if (!held) {
+          const failed = r.pts && !r.pts.length;
+          r.check = t + (failed ? RETRY : 1 + (u.id % 7) * 0.05);
+          r.again = t + (failed ? RETRY : 0.5);
+        }
+      }
+    }
+    if (!r.pts) return null;
+    if (!r.pts.length) return this.stopAhead(u, r);
+    const near = Math.max(60, Math.min(u.radius * 0.7, 250));
+    const last = r.pts.length - 1;
+    for (;;) {
+      if (r.i >= last) break;
+      const p = r.pts[r.i];
+      const d2 = (u.x - p.x) ** 2 + (u.y - p.y) ** 2;
+      if (
+        p.turn || p.arc
+          ? Math.abs(wrap(u.heading - p.h)) < 0.09
+          : d2 < (p.close || near) ** 2 ||
+            (p.close && d2 < near * near && (p.x - u.x) * Math.cos(u.heading) + (p.y - u.y) * Math.sin(u.heading) < 0)
+      )
+        r.i++;
+      else break;
+    }
+    if (r.i >= last) {
+      const end = r.pts[last];
+      if (!end.partial) return null;
+      if ((u.x - end.x) ** 2 + (u.y - end.y) ** 2 > near * near) {
+        r.wp.x = end.x;
+        r.wp.y = end.y;
+        r.wp.speed = undefined;
+        return r.wp;
+      }
+      r.pts = [];
+      r.check = r.again = t + RETRY;
+      return this.stopAhead(u, r);
+    }
+    const p = r.pts[r.i];
+    if (p.turn || p.arc) {
+      this.ahead(u, p.h, r.wp);
+      r.wp.speed = p.turn ? 0 : p.speed;
+    } else {
+      r.wp.x = p.x;
+      r.wp.y = p.y;
+      r.wp.speed = p.speed;
+    }
+    return r.wp;
+  }
+
+  stopAhead(u, r) {
+    this.ahead(u, u.heading, r.wp);
+    r.wp.speed = 0;
+    return r.wp;
+  }
+
+  // A point straight ahead along heading h that only gives the direction to steer: 1000 out, but never past the
+  // map edge, where the ship steering takes no waypoint (it would steer for the order goal instead, so a turn on
+  // the spot near the edge never came round and a held ship kept flying).
+  ahead(u, h, wp) {
+    const w = this.world,
+      c = Math.cos(h),
+      s = Math.sin(h);
+    let L = 1000;
+    if (c > 1e-9) L = Math.min(L, (w.max.x - u.x) / c);
+    else if (c < -1e-9) L = Math.min(L, (w.min.x - u.x) / c);
+    if (s > 1e-9) L = Math.min(L, (w.max.y - u.y) / s);
+    else if (s < -1e-9) L = Math.min(L, (w.min.y - u.y) / s);
+    L = Math.max(1, L * 0.999);
+    wp.x = Math.min(w.max.x, Math.max(w.min.x, u.x + c * L));
+    wp.y = Math.min(w.max.y, Math.max(w.min.y, u.y + s * L));
+    return wp;
+  }
+
+  holdOld(u, t) {
+    const r = u.route;
+    if (!r || !r.pts || !r.pts.length || !u.order || !(r.order === u.order || u.order.group > 1)) return false;
+    r.ver = this.version;
+    r.check = r.again = t + RETRY;
+    return true;
+  }
+
+  stillGood(u, r, goal) {
+    const q = this.ext(u),
+      v = Math.max(1, u.maxSpeed || 40);
+    this.fieldsAvoidedOn(u, goal.x, goal.y);
+    const here = this.sweep(u, q, u.x, u.y, u.x, u.y, 0, 0, true) & ~MOVING;
+    if (!r.pts) return here || !(this.sweep(u, q, u.x, u.y, goal.x, goal.y, 0, Math.hypot(goal.x - u.x, goal.y - u.y) / v, true) & ~MOVING);
+    let ax = u.x,
+      ay = u.y,
+      t0 = 0;
+    for (let i = r.i; i < r.pts.length; i++) {
+      const p = r.pts[i],
+        dt = Math.hypot(p.x - ax, p.y - ay) / Math.max(1, p.speed || v);
+      if (this.sweep(u, q, ax, ay, p.x, p.y, t0, t0 + dt, true) & STILL && !(i === r.i && here & STILL)) return false;
+      ax = p.x;
+      ay = p.y;
+      t0 += dt;
+    }
+    return true;
+  }
+}

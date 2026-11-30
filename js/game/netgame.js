@@ -1,0 +1,751 @@
+import { db } from '../gamedata.js';
+import { execute } from './commands.js';
+import { simRandomState, simRandomDraws } from './simrandom.js';
+import { unitHash, unitDetail, compareReports } from './desyncreport.js';
+
+export const TURN = 3;
+export const CHAT_MAX = 160;
+
+export function chatText(from, text, team) {
+  const where = team && from.spectator ? '(Spectators)' : db.t(team ? 'TEXT_CHAT_MESSAGE_TEAM' : 'TEXT_CHAT_MESSAGE_ALL') || (team ? '(Team)' : '(All)');
+  return `${from.name}${where}: ${text}`;
+}
+const SPECTATOR_COLOR = '#c3ab02';
+const DELAY = 2;
+const MAX_AHEAD = 8;
+const HASH_EVERY = 10;
+const MAX_RESYNCS = 5;
+const MAX_TURN_CMDS = 64;
+const MAX_CMD_CHARS = 32768,
+  // a battle report lists every surviving unit and structure, so it may be much larger than an order
+  MAX_RESULT_CHARS = 1 << 21;
+const REPORT_WAIT = 15000;
+const TAGGED = new Set(['cmd', 'loaded', 'go', 'turn', 'ack', 'desync', 'resume']);
+// an order as a peer receives it: plain data made in this window
+export function wireCopy(cmd) {
+  if (!cmd || typeof cmd !== 'object') return cmd;
+  try {
+    return JSON.parse(JSON.stringify(cmd));
+  } catch {
+    return cmd;
+  }
+}
+
+const F64 = new Float64Array(1),
+  U32 = new Uint32Array(F64.buffer);
+
+export function stateHash(world, keep = null) {
+  let h = 0x811c9dc5 | 0;
+  const mixInt = v => {
+    h = Math.imul(h ^ (v | 0), 0x01000193);
+  };
+  const mix = v => {
+    F64[0] = v || 0;
+    mixInt(U32[0]);
+    mixInt(U32[1]);
+  };
+  mix(world.time);
+  for (const x of simRandomState()) mixInt(x);
+  for (const p of world.players) {
+    mix(p.credits);
+    mixInt(p.id);
+  }
+  mixInt(world.units.length);
+  mixInt(world.projectiles.length);
+  for (const u of world.units) {
+    const g = unitHash([u.x, u.y, u.heading, u.health, u.shield]);
+    mixInt(u.id);
+    mixInt(g);
+    if (keep) {
+      keep.ids.push(u.id);
+      keep.hs.push(g);
+    }
+  }
+  return h >>> 0;
+}
+
+export class Lockstep {
+  constructor(game, net) {
+    this.game = game;
+    this.net = net;
+    this.epoch = net.epoch || 0;
+    this.session = net.session;
+    this.me = net.me;
+    this.host = net.me === 0;
+    this.turns = new Map();
+    this.tick = 0;
+    this.started = false;
+    this.ackOf = new Map();
+    this.loaded = new Set();
+    this.hashes = new Map();
+    this.unitLog = [];
+    this.orderLog = [];
+    this.log = [];
+    this.collected = [];
+    this.issued = DELAY - 1;
+    this.playerOf = new Map(
+      game.setup.players
+        .flatMap((cfg, i) => (cfg.peers || [cfg.peer]).map(peer => [peer, cfg.human ? i : -1]))
+        .filter(([peer, i]) => peer !== undefined && i >= 0)
+    );
+    this.peers = [...new Set([...this.playerOf.keys(), ...(net.spectators || [])])].filter(p => p !== 0);
+    this.gone = new Set(net.gone || []);
+    this.hostPlayer = this.playerOf.get(0) ?? -1;
+    this.watchers = (net.spectators || []).filter(p => !this.playerOf.has(p));
+    this.watcherNames = new Map(this.watchers.map((p, i) => [p, game.setup.spectatorNames?.[i] || 'Spectator']));
+    this.myChat = this.chatId(this.me);
+    this.resumed = -1;
+    this.pausedAt = -1;
+    this.onMessage = this.session.on('message', (from, m) => this.receive(from, m));
+    this.offLeave = this.session.on('leave', peer => this.dropped(peer));
+    this.offClosed = this.session.on('closed', why => {
+      if (!this.game.over)
+        this.game.message(why === 'host left' ? 'The host has left the game.' : 'The connection to the game was lost.', 'bad');
+      this.lost = true;
+    });
+    for (let n = 0; n < DELAY; n++) this.turns.set(n, []);
+    this.stalls = new StallLog(this);
+    if (typeof window !== 'undefined') window.stallLog = this.stalls;
+    this.pinger = setInterval(() => {
+      if (this.lost) return;
+      const t = performance.now();
+      if (this.host) {
+        for (const p of this.peers) if (!this.gone.has(p)) this.session.send(p, { k: 'ping', t });
+      } else this.session.send(0, { k: 'ping', t });
+    }, 2000);
+  }
+
+  tx(peer, m) {
+    this.session.send(peer, { ...m, e: this.epoch });
+  }
+  bc(m) {
+    this.session.broadcast({ ...m, e: this.epoch });
+  }
+
+  close() {
+    this.closed = true;
+    clearTimeout(this.reportTimer);
+    this.onMessage?.();
+    this.offLeave?.();
+    this.offClosed?.();
+    clearInterval(this.pinger);
+    clearInterval(this.loadedTimer);
+  }
+
+  frame(owed, limit, extra, stepMs = 0) {
+    this.owedNow = owed;
+    this.stalls.frame(owed, limit, extra, stepMs);
+  }
+
+  netStats(stepSec) {
+    const now = performance.now(),
+      r = (this.rate ||= { t: now, tick: this.tick, tps: 0 });
+    if (now - r.t >= 500) {
+      r.tps = ((this.tick - r.tick) * 1000) / (now - r.t);
+      r.t = now;
+      r.tick = this.tick;
+    }
+    const g = this.game,
+      speed = g.speed || 1,
+      pings = [...this.stalls.pings.values()].map(l => l[l.length - 1]).filter(v => v >= 0);
+    const ping = pings.length ? Math.max(...pings) : null,
+      list = this.stalls.list;
+    return {
+      tps: r.tps,
+      target: g.paused || g.over ? 0 : speed / stepSec,
+      turns: r.tps / TURN,
+      ping,
+      behind: Math.max(0, Math.round(this.owedNow || 0)),
+      stalls: list.length,
+      stallMs: list.reduce((a, e) => a + e.ms, 0),
+      now: this.stalls.ep ? this.stalls.ep.cause : null,
+      delay: (DELAY * TURN * stepSec * 1000) / speed + (this.host || ping === null ? 0 : ping / 2),
+      desync: !!this.desynced,
+      host: this.host
+    };
+  }
+
+  clock() {
+    const g = this.game;
+    return g.world ? g.world.time : g.galaxy?.time || 0;
+  }
+
+  player(pid) {
+    return this.game.netPlayer ? this.game.netPlayer(pid) : this.game.world.players[pid];
+  }
+
+  ready() {
+    return new Promise(done => {
+      if (this.started) {
+        done();
+        return;
+      }
+      this.go = done;
+      if (this.host) {
+        this.loaded.add(0);
+        this.checkLoaded();
+        return;
+      }
+      const say = () => {
+        if (!this.started) this.tx(0, { k: 'loaded' });
+        else clearInterval(this.loadedTimer);
+      };
+      say();
+      this.loadedTimer = setInterval(say, 1000);
+    });
+  }
+
+  checkLoaded() {
+    if (this.started || !this.go || !this.peers.every(p => this.loaded.has(p) || this.gone.has(p))) return;
+    this.bc({ k: 'go' });
+    this.begin();
+  }
+  begin() {
+    if (this.started) return;
+    this.started = true;
+    clearInterval(this.loadedTimer);
+    this.go?.();
+    if (this.host && this.net.speed && this.net.speed !== 1 && this.net.sessionSpeed === undefined) this.setSpeed(this.net.speed);
+  }
+
+  // The host runs its own order from a JSON copy, exactly as its peers get it over the wire. That also keeps the order
+  // log from holding objects made in a battle window that has closed: any one of them keeps that whole window alive.
+  command(cmd) {
+    if (this.host) this.collected.push([this.hostPlayer, wireCopy(cmd)]);
+    else this.tx(0, { k: 'cmd', cmd });
+  }
+
+  receive(from, m) {
+    // the host hears only the players and spectators of this game
+    if (this.host && !this.peers.includes(from)) return;
+    if (m.k === 'ping') {
+      this.session.send(from, { k: 'pong', t: m.t });
+      return;
+    }
+    if (m.k === 'pong') {
+      if (Number.isFinite(m.t)) this.stalls.ping(from, performance.now() - m.t);
+      return;
+    }
+    if (m.k === 'stallq') {
+      this.session.send(from, { k: 'stalls', text: this.stalls.report() });
+      return;
+    }
+    if (m.k === 'stalls') {
+      const who = this.host ? this.player(this.playerOf.get(from))?.name || 'A player' : this.player(this.hostPlayer)?.name || 'The host';
+      this.stalls.show(`${who}: ${String(m.text || '').slice(0, 600)}`);
+      return;
+    }
+    if (m.k === 'resync') {
+      this.resyncFrom(from, m);
+      return;
+    }
+    if (m.k === 'desyncrep') {
+      if (this.host && (m.e | 0) === this.epoch) this.gotReport(from, m.data);
+      return;
+    }
+    if (m.k === 'desynctext') {
+      if (from === 0 && typeof m.text === 'string') this.showReport(m.text);
+      return;
+    }
+    if (TAGGED.has(m.k) && (m.e | 0) !== this.epoch) return;
+    if (this.host) {
+      const pid = this.playerOf.get(from);
+      if (m.k === 'cmd' && pid !== undefined && !this.gone.has(from) && m.cmd && typeof m.cmd.c === 'string') {
+        // a peer flooding orders could stall every machine: keep a turn's worth that a person could give, of a sane size
+        if (this.collected.filter(([p]) => p === pid).length < MAX_TURN_CMDS && JSON.stringify(m.cmd).length <= (m.cmd.c === 'result' ? MAX_RESULT_CHARS : MAX_CMD_CHARS))
+          this.collected.push([pid, m.cmd]);
+      }
+      else if (m.k === 'loaded') {
+        this.loaded.add(from);
+        if (this.started) this.tx(from, { k: 'go' });
+        else this.checkLoaded();
+      } else if (m.k === 'chat' && this.chatId(from) !== undefined) this.chat(this.chatId(from), m.text, !!m.team);
+      else if (m.k === 'ack') {
+        // only a turn the host has issued, never backwards; only players' hashes can call a desync
+        if (!Number.isInteger(m.n) || m.n > this.issued || m.n < (this.ackOf.get(from) ?? -1)) return;
+        this.ackOf.set(from, m.n);
+        if (m.h !== undefined && pid !== undefined) {
+          const ours = this.hashes.get(m.n);
+          if (ours !== undefined && ours !== m.h && !this.desynced) {
+            this.desynced = true;
+            this.bc({ k: 'desync', n: m.n });
+            this.desync(m.n);
+          }
+        }
+      }
+    } else {
+      if (m.k === 'turn') this.turns.set(m.n, m.cmds);
+      else if (m.k === 'go') this.begin();
+      else if (m.k === 'desync') this.desync(m.n);
+      else if (m.k === 'resume') this.lift(m.n);
+      else if (m.k === 'chat') this.game.chatLine?.(this.speaker(m.from), m.text, m.team, m.from === this.myChat);
+    }
+  }
+
+  dropped(peer) {
+    if (!this.host || this.gone.has(peer)) return;
+    this.gone.add(peer);
+    const pid = this.playerOf.get(peer);
+    if (pid !== undefined && [...this.playerOf].every(([p, i]) => i !== pid || this.gone.has(p))) this.collected.push([pid, { c: 'left' }]);
+    else if (pid !== undefined) this.game.peerLeft?.(peer, pid);
+    this.checkLoaded();
+  }
+
+  togglePause() {
+    if (!this.host) {
+      this.game.message('Only the host can pause the game.', 'bad');
+      return;
+    }
+    if (this.game.paused) {
+      this.bc({ k: 'resume', n: this.pausedAt });
+      this.lift(this.pausedAt);
+    } else this.command({ c: 'pause' });
+  }
+  setSpeed(s) {
+    if (!this.host && !this.game.anyoneSetsSpeed) {
+      this.game.message('Only the host can change the game speed.', 'bad');
+      return;
+    }
+    this.command({ c: 'speed', s });
+  }
+  lift(n) {
+    this.resumed = Math.max(this.resumed, n);
+    if (this.pausedAt <= this.resumed) this.game.paused = false;
+  }
+
+  say(text, team) {
+    text = String(text || '')
+      .slice(0, CHAT_MAX)
+      .trim();
+    if (!text) return;
+    if (text.toLowerCase() === '/stalls') {
+      this.stalls.show(`You: ${this.stalls.report()}`);
+      console.info('[stalls]', this.stalls.report(true));
+      if (this.host) this.session.broadcast({ k: 'stallq' });
+      else this.session.send(0, { k: 'stallq' });
+      return;
+    }
+    if (this.host) this.chat(this.myChat, text, team);
+    else this.session.send(0, { k: 'chat', text, team });
+  }
+  chatId(peer) {
+    if (this.playerOf.has(peer)) return this.playerOf.get(peer);
+    return this.watchers.includes(peer) ? 's' + peer : undefined;
+  }
+  speaker(id) {
+    if (typeof id !== 'string') return this.player(id);
+    const peer = +id.slice(1);
+    if (!this.watcherNames.has(peer)) return null;
+    return { name: this.watcherNames.get(peer), spectator: true, team: undefined, color: SPECTATOR_COLOR };
+  }
+  chat(pid, text, team) {
+    text = String(text || '')
+      .slice(0, CHAT_MAX)
+      .trim();
+    const from = this.speaker(pid);
+    if (!text || !from) return;
+    const to = [...this.playerOf, ...this.watchers.map(p => [p, 's' + p])];
+    for (const [peer, id] of to) {
+      if (this.gone.has(peer)) continue;
+      const watching = typeof id === 'string';
+      if (team && (from.spectator ? !watching : watching || this.player(id)?.team !== from.team)) continue;
+      if (peer === 0) this.game.chatLine?.(from, text, team, pid === this.myChat);
+      else this.session.send(peer, { k: 'chat', from: pid, text, team });
+    }
+  }
+
+  waitingFor() {
+    if (!this.host) return [this.player(this.hostPlayer)?.name || 'the host'];
+    const n = Math.floor(this.tick / TURN);
+    return this.peers
+      .filter(p => !this.gone.has(p) && (this.ackOf.get(p) ?? -1) < n - MAX_AHEAD)
+      .map(p => this.player(this.playerOf.get(p))?.name || 'a player');
+  }
+
+  desync(n) {
+    this.desynced = true;
+    console.warn('[lockstep] desync at turn', n);
+    const report = this.canReport();
+    if (report) import('./savegame.js').then(m => (this.saveMod = m));
+    if (this.host && report) {
+      this.reportFor = { n, peers: new Set(this.peers.filter(p => !this.gone.has(p))), got: new Map(), mine: null };
+      this.collected.push([this.hostPlayer, { c: 'desyncdump', n }]);
+      this.reportTimer = setTimeout(() => this.finishReport(), REPORT_WAIT);
+    }
+    if (this.canResync()) {
+      this.game.message(`The battle has drifted apart between the players (turn ${n}). Everyone is put back on the host's battle…`, 'bad');
+      if (this.host && !report) this.wantResync = true;
+      return;
+    }
+    this.game.message(`The battle has drifted apart between the players (turn ${n}). It goes on, but no longer in agreement.`, 'bad');
+  }
+
+  canReport() {
+    const g = this.game;
+    return !!(g.world && !g.galactic && !g.over);
+  }
+
+  dump(bad, at) {
+    const g = this.game,
+      M = this.saveMod;
+    const rec = { bad, at, orders: this.orderLog.slice() };
+    let diagP = null,
+      saveP = null;
+    try {
+      saveP = M ? M.snapshotNow(g).catch(e => ({ failed: String(e.message || e) })) : null;
+      if (g.mirror?.worker) diagP = g.mirror.diag(bad * TURN);
+      else {
+        rec.units = unitDetail(g.world);
+        rec.rng = { draws: simRandomDraws(), state: simRandomState() };
+        const k = this.unitLog.find(k => k.n === bad);
+        rec.record = k ? { ids: k.ids, hs: k.hs } : null;
+        rec.routes = g.world.paths?.routeLog ? g.world.paths.routeLog.slice() : null;
+      }
+    } catch (e) {
+      console.error('[lockstep] desync report', e);
+    }
+    Promise.all([diagP, saveP])
+      .then(async ([d, save]) => {
+        if (d) Object.assign(rec, { units: d.units, rng: d.rng, record: d.record, routes: d.routes });
+        if (save && !save.failed) rec.save = save;
+        if (this.host) this.gotReport(0, null, rec);
+        else if (M) this.session.send(0, { k: 'desyncrep', e: this.epoch, data: await M.packSave(rec) });
+      })
+      .catch(e => console.error('[lockstep] desync report', e));
+  }
+
+  async gotReport(from, packed, rec = null) {
+    const R = this.reportFor;
+    // only the peers this report asked, once each, before anything is unpacked
+    if (!R || (from !== 0 && (!R.peers.has(from) || R.got.has(from)))) return;
+    try {
+      if (!rec) rec = await (this.saveMod || (await import('./savegame.js'))).unpackSave(packed);
+    } catch (e) {
+      console.error('[lockstep] desync report from a player could not be read', e);
+      return;
+    }
+    if (from === 0) R.mine = rec;
+    else if (R.peers.has(from)) R.got.set(from, rec);
+    if (R.mine && [...R.peers].every(p => R.got.has(p) || this.gone.has(p))) this.finishReport();
+  }
+
+  finishReport() {
+    const R = this.reportFor;
+    if (!R || R.done) return;
+    R.done = true;
+    clearTimeout(this.reportTimer);
+    const parts = [];
+    for (const p of R.peers) {
+      const name = this.player(this.playerOf.get(p))?.name || 'player ' + p,
+        theirs = R.got.get(p);
+      if (!R.mine || !theirs) {
+        parts.push(`[desync report] turn ${R.n}: no report from ${R.mine ? name : 'the host'}`);
+        continue;
+      }
+      try {
+        parts.push(compareReports(R.mine, theirs, name));
+      } catch (e) {
+        parts.push(`[desync report] turn ${R.n}: the reports could not be compared (${e.message || e})`);
+      }
+    }
+    const text = parts.join('\n\n');
+    this.reportText = text;
+    this.showReport(text, R);
+    if (this.canResync()) this.wantResync = true;
+    else this.bc({ k: 'desynctext', text });
+  }
+
+  showReport(text, raw = null) {
+    console.warn(text);
+    if (typeof window !== 'undefined') (window.desyncReports ||= []).push({ text, raw });
+  }
+
+  canResync() {
+    const g = this.game,
+      s = g.setup || {};
+    return !!(
+      this.net.relaunch &&
+      g.world &&
+      !g.galactic &&
+      !g.over &&
+      !s.campaign &&
+      !s.linkedTactical &&
+      !this.noResync &&
+      (s.resyncs || 0) < MAX_RESYNCS
+    );
+  }
+
+  nextSetup() {
+    const { net, restore, keepReport, ...rest } = this.game.setup;
+    const s = JSON.parse(JSON.stringify(rest));
+    s.resyncs = (s.resyncs || 0) + 1;
+    s.restoreSlot = -1;
+    return s;
+  }
+
+  async sendState() {
+    try {
+      const { snapshotNow, packSave } = await import('./savegame.js');
+      const snap = await snapshotNow(this.game);
+      const save = await packSave(snap);
+      if (this.closed) return;
+      const setup = this.nextSetup(),
+        to = this.epoch + 1;
+      this.session.broadcast({ k: 'resync', to, setup, save, report: this.reportText });
+      this.relaunch(setup, snap, to);
+    } catch (e) {
+      console.error('[lockstep] resync', e);
+      this.giveUp();
+    }
+  }
+
+  resyncFrom(from, m) {
+    if (this.host || from !== 0 || this.closed || !(m.to > this.epoch) || !this.net.relaunch || !m.save || !m.setup) return;
+    this.resyncing = true;
+    if (typeof m.report === 'string' && m.report) this.showReport(m.report);
+    this.game.message("Loading the host's battle…", 'bad');
+    import('./savegame.js')
+      .then(({ unpackSave }) => unpackSave(m.save))
+      .then(
+        snap => {
+          if (!this.closed) this.relaunch(m.setup, snap, m.to);
+        },
+        e => {
+          console.error('[lockstep] resync', e);
+          this.giveUp();
+        }
+      );
+  }
+
+  giveUp() {
+    this.resyncing = false;
+    this.wantResync = false;
+    this.noResync = true;
+    this.game.message('The battle could not be put back in agreement. It goes on, but no longer in agreement.', 'bad');
+  }
+
+  relaunch(setup, snap, epoch) {
+    const g = this.game,
+      rig = g.renderer?.rig,
+      view = rig ? { x: rig.x, y: rig.y, dist: rig.dist, yaw: rig.yaw, pitch: rig.pitch } : null;
+    const net = { ...this.net, epoch, gone: this.host ? [...this.gone] : [], speed: this.host ? g.speed || 1 : 1 };
+    // the battle report so far (who built and lost what, the graphs over time) lives outside the saved battle:
+    // it goes on into the relaunched battle instead of starting again at nothing
+    let keepReport = null;
+    try {
+      keepReport = g.keepReport?.() || null;
+    } catch (e) {
+      console.warn('[lockstep] battle report', e);
+    }
+    this.close();
+    this.net.relaunch({ ...setup, restore: snap, keepView: view, keepReport, net });
+  }
+
+  behind() {
+    return this.host ? 0 : Math.max(0, Math.max(...this.turns.keys(), 0) - Math.floor(this.tick / TURN) - DELAY);
+  }
+
+  step() {
+    if (!this.started) return false;
+    const n = Math.floor(this.tick / TURN);
+    if (this.tick % TURN === 0 && !this.turnBegun) {
+      if (this.resyncing) {
+        this.blocked = 'putting the battle back in agreement';
+        return false;
+      }
+      if (this.wantResync && this.host) {
+        this.wantResync = false;
+        this.resyncing = true;
+        this.blocked = 'putting the battle back in agreement';
+        this.sendState();
+        return false;
+      }
+      if (this.host) {
+        const late = this.peers.filter(p => !this.gone.has(p) && (this.ackOf.get(p) ?? -1) < n - MAX_AHEAD);
+        if (late.length) {
+          this.blocked = 'waiting for ' + late.map(p => this.player(this.playerOf.get(p))?.name || 'a player').join(', ');
+          return false;
+        }
+        while (this.issued < n + DELAY) {
+          const t = ++this.issued,
+            cmds = this.collected.splice(0);
+          this.turns.set(t, cmds);
+          this.bc({ k: 'turn', n: t, cmds });
+        }
+      }
+      const cmds = this.turns.get(n);
+      if (!cmds) {
+        this.blocked = 'no turn yet from the host';
+        return false;
+      }
+      this.turns.delete(n);
+      this.turnBegun = true;
+      if (n % HASH_EVERY === 0) {
+        const keep = { n, ids: [], hs: [] };
+        const h = this.game.hashState ? this.game.hashState(keep) : stateHash(this.game.world, keep);
+        if (!this.game.mirror) {
+          this.unitLog.push(keep);
+          if (this.unitLog.length > 6) this.unitLog.shift();
+        }
+        this.hashes.set(n, h);
+        if (this.log.length < 10000) this.log.push(h);
+      }
+      if (this.hashes.size > 64) this.hashes.delete(this.hashes.keys().next().value);
+      this.blocked = null;
+      for (const [pid, cmd] of cmds) {
+        this.orderLog.push([n, pid, cmd]);
+        if (this.orderLog.length > 400) this.orderLog.splice(0, 100);
+        if (cmd.c === 'desyncdump') {
+          if (pid === this.hostPlayer && Number.isInteger(cmd.n)) this.dump(cmd.n, n);
+          continue;
+        }
+        const player = this.player(pid);
+        if (!player && pid !== this.hostPlayer) continue;
+        if (cmd.c === 'pause') {
+          if (pid === this.hostPlayer && n > this.resumed) {
+            this.pausedAt = n;
+            this.game.paused = true;
+          }
+          continue;
+        }
+        if (cmd.c === 'speed') {
+          if ((pid === this.hostPlayer || this.game.anyoneSetsSpeed) && (this.game.speeds || [0.5, 1, 2, 4]).includes(+cmd.s)) {
+            this.game.speed = +cmd.s;
+            this.game.speedChanged?.(player, pid);
+          }
+          continue;
+        }
+        if (!player) continue;
+        if (cmd.c === 'left') {
+          if (player.left) continue;
+          const ai = this.game.takeOver(player, pid);
+          this.game.message(`${player.name} has left the game.${ai ? ' The computer takes over their forces.' : ''}`, 'bad');
+        }
+        let r;
+        try {
+          r = this.game.execute ? this.game.execute(pid, cmd) : execute(this.game.world, player, cmd);
+        } catch (e) {
+          console.error('[lockstep] command', cmd, e);
+          continue;
+        }
+        if (pid === this.playerOf.get(this.me)) this.game.commandResult(cmd, r);
+      }
+    }
+    return true;
+  }
+
+  stepped() {
+    const ended = this.advance();
+    if (ended >= 0) this.ackTurn(ended);
+  }
+
+  // Moves on to the next tick; returns the turn that just ended, or -1. A battle stepping on another thread
+  // advances as it sends each step and acknowledges the turn once that thread has answered with its hash.
+  advance() {
+    this.tick++;
+    if (this.tick % TURN !== 0) return -1;
+    this.turnBegun = false;
+    return this.tick / TURN - 1;
+  }
+
+  ackTurn(n) {
+    if (!this.host) this.tx(0, n % HASH_EVERY === 0 ? { k: 'ack', n, h: this.hashes.get(n) } : { k: 'ack', n });
+  }
+}
+
+class StallLog {
+  constructor(lock) {
+    this.lock = lock;
+    this.list = [];
+    this.ep = null;
+    this.last = 0;
+    this.lastStep = 0;
+    this.pings = new Map();
+  }
+
+  frame(owed, limit, extra, stepMs) {
+    const L = this.lock,
+      g = L.game,
+      now = performance.now(),
+      gap = this.last ? now - this.last : 0;
+    this.last = now;
+    if (!L.started || g.paused || g.over) {
+      this.end(now);
+      if (g.over && !this.told) {
+        this.told = true;
+        clearInterval(L.pinger);
+        console.info('[stalls] battle over:', this.report(true));
+      }
+      return;
+    }
+    if (gap >= 250 && !document.hidden && this.lastStep < gap / 2) this.add('browser pause', gap);
+    this.lastStep = stepMs;
+    const cause = owed > limit ? extra || L.blocked || 'slow steps' : stepMs > 40 ? 'slow steps' : null;
+    if (cause !== (this.ep && this.ep.cause)) {
+      this.end(now);
+      if (cause) this.ep = { cause, start: now, at: L.clock() };
+    }
+  }
+  end(now) {
+    if (this.ep) {
+      this.add(this.ep.cause, now - this.ep.start, this.ep.at);
+      this.ep = null;
+    }
+  }
+  add(cause, ms, at = this.lock.clock()) {
+    if (ms < 100) return;
+    this.list.push({ cause, ms, at });
+    if (this.list.length > 2000) this.list.shift();
+  }
+
+  ping(peer, ms) {
+    const l = this.pings.get(peer) || [];
+    l.push(ms);
+    if (l.length > 300) l.shift();
+    this.pings.set(peer, l);
+  }
+
+  report(full = false) {
+    const L = this.lock,
+      clock = s => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`,
+      sec = ms => (ms / 1000).toFixed(1) + ' s';
+    const by = new Map();
+    for (const e of this.list) {
+      const b = by.get(e.cause) || { n: 0, ms: 0, max: 0 };
+      b.n++;
+      b.ms += e.ms;
+      b.max = Math.max(b.max, e.ms);
+      by.set(e.cause, b);
+    }
+    const total = this.list.reduce((a, e) => a + e.ms, 0);
+    let out =
+      `at ${clock(L.clock())}: ` +
+      (this.list.length
+        ? `${this.list.length} stall${this.list.length === 1 ? '' : 's'}, ${sec(total)} in all - ` +
+          [...by]
+            .sort((a, b) => b[1].ms - a[1].ms)
+            .map(([c, b]) => `${c} ${b.n}x ${sec(b.ms)} (longest ${sec(b.max)})`)
+            .join('; ')
+        : 'no stalls');
+    const links = [...this.pings].map(([peer, l]) => {
+      const s = l.slice().sort((a, b) => a - b),
+        name = peer === 0 ? 'host' : L.player(L.playerOf.get(peer))?.name || 'player';
+      return `${name} ${(L.session.linkMode && L.session.linkMode(peer)) || '?'} ping ${Math.round(s[s.length >> 1])} ms (worst ${Math.round(s[s.length - 1])})`;
+    });
+    if (links.length) out += '. Links: ' + links.join(', ');
+    if (full && this.list.length)
+      out +=
+        '\nLongest: ' +
+        this.list
+          .slice()
+          .sort((a, b) => b.ms - a.ms)
+          .slice(0, 10)
+          .map(e => `${clock(e.at)} ${e.cause} ${sec(e.ms)}`)
+          .join(' | ');
+    return out;
+  }
+
+  show(text) {
+    this.lock.game.message(text, '', '', 30000);
+  }
+}
