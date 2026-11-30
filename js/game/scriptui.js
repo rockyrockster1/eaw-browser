@@ -1,0 +1,712 @@
+import { db } from '../gamedata.js';
+import { loadNativePanelAssets, tintShell, animateScan } from './nativepanel.js';
+import { drawMesh, uiMeshClipPath, uiBoneTransforms } from './hud.js';
+import { iconUrl, iconCanvasRect, iconAdditiveUrl } from '../icons.js';
+import { fontFamily } from '../fonts.js';
+import { snapNativeText } from '../nativefont.js';
+import { setComponentText } from './componenttext.js';
+import { loadALA, animName, frameKeys } from '../ala.js';
+
+const yes = s => /^(true|yes|1)$/i.test(s || '');
+const token = (c, p) => c?.val(p).trim().split(/\s+/)[0] || '';
+const pair = s =>
+  String(s || '')
+    .split(/[\s,]+/)
+    .map(Number);
+const css = s => (s ? `url("${s}")` : 'none');
+
+const LOCAL_KEYS = new Set(['B_OPTION_G', 'B_DROID_HELP', 'B_STORY_ARC_G']);
+const VIEW_KEYS = /^B_FILTERS\d$/;
+function boneButton(matrix, bone, component) {
+  const icon = iconCanvasRect(token(component, 'Icon_Texture_Name')),
+    scale = component.num('Scale', 1),
+    w = Math.max(1, (icon?.w || 0) * scale),
+    h = Math.max(1, (icon?.h || 0) * scale),
+    x = matrix[3],
+    y = matrix[7],
+    z = matrix[11];
+  const verts = [
+    { x: x - w / 2, y: y - h / 2, z },
+    { x: x + w / 2, y: y - h / 2, z },
+    { x: x + w / 2, y: y + h / 2, z },
+    { x: x - w / 2, y: y + h / 2, z }
+  ];
+  return {
+    verts,
+    indices: [0, 1, 2, 0, 2, 3],
+    texture: '',
+    hidden: true,
+    noCollision: true,
+    bone,
+    depth: z,
+    origin: { x, y, z },
+    rect: { x: x - w / 2, y: y - h / 2, w, h }
+  };
+}
+
+export class ScriptUI {
+  constructor(game, data) {
+    this.game = game;
+    this.comps = data.comps;
+    this.states = new Map();
+    this.shells = new Map();
+    this.controls = new Map();
+    this.pending = new Set();
+    this.outlines = new Map();
+    this.filterDefs = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    this.filterDefs.setAttribute('width', '0');
+    this.filterDefs.setAttribute('height', '0');
+    this.filterDefs.style.position = 'fixed';
+    document.body.appendChild(this.filterDefs);
+    this.main = { root: game.ui.root, shell: data.shell, centered: false };
+    const existing = new Set([...game.ui.root.querySelectorAll('[data-control]')].map(e => e.dataset.control.toUpperCase()));
+    this.nativeControls = new Map([...game.ui.root.querySelectorAll('[data-control]')].map(e => [e.dataset.control.toUpperCase(), e]));
+    this.forcedNativeDepth = 0;
+    for (const [name, el] of this.nativeControls) {
+      el.addEventListener(
+        'click',
+        e => {
+          if (this.states.get(name)?.enabled === false) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+          }
+        },
+        true
+      );
+      el.addEventListener('click', () => {
+        if (!this.forcedNativeDepth && !el.disabled && !el.classList.contains('dis')) {
+          if (game.net) game.order({ c: 'ui', name, native: true });
+          else game.story?.clickGUI(name);
+        }
+      });
+    }
+    for (const [name, mesh] of data.shell) {
+      const c = this.comps.get(name),
+        type = c?.val('Type');
+      if (!existing.has(name) && /^(TextButton|Button)$/i.test(type || '') && !/^B_(CREATE_|FILTERS\d+$|SCROLL_|DIAL$)/.test(name))
+        this.buildControl(this.main, name, mesh);
+    }
+  }
+
+  snapshot() {
+    return [...this.states.values()].map(s => ({ ...s, tint: s.tint && [...s.tint], layerTint: s.layerTint && [...s.layerTint] }));
+  }
+
+  restore(list) {
+    for (const saved of list || []) {
+      const s = this.state(saved.name);
+      Object.assign(s, { ...saved, tint: saved.tint && [...saved.tint] });
+      if (s.visible) this.visibility(s.name, true);
+      else this.apply(s.name);
+    }
+  }
+
+  state(name) {
+    const key = String(name).toUpperCase();
+    if (!this.states.has(key)) {
+      const c = this.comps.get(key),
+        tint = pair(c?.val('Color') || '255 255 255 255').map(v => v / 255);
+      this.states.set(key, {
+        name: key,
+        visible: !yes(c?.val('Hidden')),
+        enabled: true,
+        selected: false,
+        text: db.t(token(c, 'Associated_Text')),
+        textSource: token(c, 'Associated_Text'),
+        icon: null,
+        tint
+      });
+    }
+    return this.states.get(key);
+  }
+
+  visibility(name, visible) {
+    const s = this.state(name);
+    s.visible = !!visible;
+    const c = this.comps.get(s.name);
+    if (visible && /^Shell$/i.test(c?.val('Type') || '') && c.val('Model_Name') && !this.shells.has(s.name)) this.loadShell(s.name);
+    this.apply(s.name);
+  }
+  scriptDisabled(name) {
+    return this.states.get(String(name).toUpperCase())?.enabled === false;
+  }
+  enable(name, enabled) {
+    const s = this.state(name);
+    if (s.enabled === !!enabled) return;
+    s.enabled = !!enabled;
+    if (yes(this.comps.get(s.name)?.val('Disable_Darken'))) {
+      const v = enabled ? 1 : 128 / 255;
+      s.tint = [v, v, v, 1];
+      s.layerTint = s.tint;
+    }
+    this.apply(name);
+  }
+  text(name, text) {
+    const state = this.state(name);
+    state.textSource = String(text ?? '');
+    state.text = db.text.get(state.textSource.toUpperCase()) ?? state.textSource;
+    this.apply(name);
+  }
+  refreshLanguage() {
+    for (const state of this.states.values()) state.text = db.text.get(state.textSource.toUpperCase()) ?? state.textSource;
+    for (const [name, rec] of this.controls) {
+      rec.b.title = db.t(token(rec.c, 'Tooltip_Text'));
+      this.apply(name);
+    }
+    this.resize();
+  }
+  icon(name, icon, ...tint) {
+    const s = this.state(name);
+    s.icon = icon;
+    s.tint = tint.length ? tint : [1, 1, 1, 1];
+    this.apply(name);
+  }
+
+  async loadShell(name) {
+    this.shells.set(name, null);
+    const root = document.createElement('div');
+    root.className = 'script-shell';
+    root.dataset.control = name;
+    root.hidden = true;
+    document.body.appendChild(root);
+    const work = (async () => {
+      const data = await loadNativePanelAssets(name, this.comps.get(name).val('Model_Name'));
+      if (!data) {
+        root.remove();
+        return;
+      }
+      const c = this.comps.get(name),
+        shell = {
+          ...data,
+          root,
+          centered: true,
+          offsetX: yes(c.val('Model_Offset_X')),
+          offsetY: yes(c.val('Model_Offset_Y')),
+          dialog: yes(c.val('Dialog_Scene'))
+        };
+      root.style.zIndex = String(20 + c.num('Base_Layer', 0));
+      root.style.pointerEvents = 'none';
+      this.shells.set(name, shell);
+      const images = tintShell(data);
+      for (const [key, mesh] of data.shell) {
+        if (!mesh.hidden && mesh.texture) {
+          const img = images.get(key),
+            material = data.materials.get(key),
+            r = mesh.rect;
+          if (!img) continue;
+          const art = document.createElement('div');
+          art.className = 'script-art';
+          art.dataset.bone = mesh.bone;
+          Object.assign(art.style, {
+            left: r.x + 'px',
+            top: -r.y - r.h + 'px',
+            width: r.w + 'px',
+            height: r.h + 'px',
+            mixBlendMode: /additive/i.test(material?.shader || '') ? 'plus-lighter' : 'normal'
+          });
+          if (!animateScan(art, mesh, img, material?.params.UVScrollRate, { x: r.x, y: r.y + r.h })) {
+            const cv = document.createElement('canvas'),
+              k = Math.min(3, Math.ceil(this.game.overlayScale() * devicePixelRatio));
+            cv.width = Math.ceil(r.w * k);
+            cv.height = Math.ceil(r.h * k);
+            cv.style.cssText = 'width:100%;height:100%;display:block';
+            drawMesh(cv.getContext('2d'), img, mesh, (x, y) => [(x - r.x) * k, (r.y + r.h - y) * k]);
+            art.appendChild(cv);
+          }
+          if (shell.dialog) art.style.pointerEvents = 'auto';
+          root.appendChild(art);
+        }
+        const component = this.comps.get(key);
+        if (/^(TextButton|Button)$/i.test(component?.val('Type') || '')) this.buildControl(shell, key, mesh);
+      }
+      const transforms = uiBoneTransforms(data.model);
+      data.model.bones.forEach((bone, index) => {
+        const key = bone.name.toUpperCase(),
+          component = this.comps.get(key);
+        if (data.shell.has(key) || this.controls.has(key) || !/^(TextButton|Button)$/i.test(component?.val('Type') || '')) return;
+        this.buildControl(shell, key, boneButton(transforms[index], index, component));
+      });
+      shell.anim = await Promise.resolve(loadALA(animName(c.val('Model_Name'), 'IDLE'))).catch(() => null);
+      this.resize();
+      this.apply(name);
+    })();
+    this.pending.add(work);
+    try {
+      await work;
+    } finally {
+      this.pending.delete(work);
+    }
+  }
+
+  async ready() {
+    while (this.pending.size) await Promise.all([...this.pending]);
+  }
+
+  buildControl(shell, name, mesh) {
+    const c = this.comps.get(name),
+      s = this.state(name),
+      b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'script-button';
+    b.dataset.control = name;
+    b.title = db.t(token(c, 'Tooltip_Text'));
+    const r = mesh.rect,
+      origin = mesh.origin;
+    if (mesh.bone !== undefined) b.dataset.bone = mesh.bone;
+    Object.assign(b.style, {
+      left: r.x + 'px',
+      top: shell.centered ? -r.y - r.h + 'px' : '',
+      bottom: shell.centered ? '' : r.y + 'px',
+      width: r.w + 'px',
+      height: r.h + 'px',
+      zIndex: String(c.num('Base_Layer', 0))
+    });
+    b.style.pointerEvents = 'none';
+    const hit = document.createElement('span');
+    hit.className = 'script-button-hit';
+    hit.setAttribute('aria-hidden', 'true');
+    Object.assign(hit.style, { position: 'absolute', inset: '0', pointerEvents: mesh.noCollision ? 'none' : 'auto', clipPath: uiMeshClipPath(mesh) });
+    const art = document.createElement('span'),
+      text = document.createElement('span');
+    art.className = 'script-button-art';
+    text.className = 'script-button-text';
+    const x = origin.x - r.x,
+      y = r.y + r.h - origin.y;
+    art.style.left = x + 'px';
+    art.style.top = y + 'px';
+    const off = pair(c.val('Text_Offset')),
+      align = yes(c.val('Left_Justified')) ? 'left' : yes(c.val('Right_Justified')) ? 'right' : 'center';
+    Object.assign(text.style, {
+      left: x + (off[0] || 0) + 'px',
+      top: y - (off[1] || 0) + 'px',
+      textAlign: align,
+      transform: `translate(${align === 'left' ? '0' : align === 'right' ? '-100%' : '-50%'},-50%)`,
+      fontFamily: fontFamily(c.val('Font_Name') || 'Arial'),
+      fontWeight: '700'
+    });
+    if (yes(c.val('Text_Outline'))) text.style.filter = `url(#${this.outline(c.num('Scale', 1))})`;
+    b.append(hit, art, text);
+    shell.root.appendChild(b);
+    const rec = { name, c, shell, mesh, b, art, text, hover: false };
+    this.controls.set(name, rec);
+    b.onpointermove = e => this.hoverAt(e.clientX, e.clientY);
+    b.onpointerleave = () => this.setHover(null);
+    b.onclick = e => {
+      e.stopPropagation();
+      const hit = e.detail ? this.pick(e.clientX, e.clientY) : rec;
+      if (hit) this.click(hit.name);
+    };
+    this.apply(name);
+    this.sizeText(rec);
+    return rec;
+  }
+
+  // A click another player made, being carried out here in lockstep (or a script press it set off): its game effects run
+  // on every machine, but what it shows (a pressed tab, a menu opening) belongs to that player's screen.
+  elsewhere() {
+    const g = this.game,
+      pid = g.uiPid;
+    return !!g.net && pid !== undefined && pid !== g.localPid;
+  }
+
+  click(name, forced = false, net = false) {
+    const key = String(name).toUpperCase(),
+      c = this.comps.get(key),
+      s = this.state(key);
+    // shown or hidden is each player's own view; whether the button works (enabled) is shared, so a click arriving from
+    // another player is checked against that alone and runs the same everywhere
+    if (!c || (!forced && ((!net && !s.visible) || !s.enabled))) return false;
+    const own = !forced && !net && this.handlers?.get(key);
+    if (own) {
+      this.game.audio?.play(c.val('Click_SFX') || 'GUI_Button_Press_2_SFX');
+      own(key);
+      if (!this.game.net) this.game.story?.clickGUI(key);
+      return true;
+    }
+    if (
+      this.game.net &&
+      !forced &&
+      !net &&
+      !LOCAL_KEYS.has(key) &&
+      !(key === 'ATTACK_BUTTON' && this.game.pauseShellOpen) &&
+      !this.game.pendingBattle?.request
+    ) {
+      this.game.audio?.play(c.val('Click_SFX') || 'GUI_Button_Press_2_SFX');
+      this.game.order({ c: 'ui', name: key });
+      // The click takes effect a few turns later on every machine; light the button now so it reads as pressed.
+      if (!yes(c.val('Tab'))) {
+        s.selected = true;
+        clearTimeout(s.release);
+        s.release = setTimeout(() => {
+          s.selected = false;
+          this.apply(key);
+        }, 200);
+        this.apply(key);
+      }
+      return true;
+    }
+    // A player on another side clicked (or a script pressed a button for them): the story hears it on every machine,
+    // but this screen's buttons stay as its own player left them.
+    // (A forced press of one of the screen's own buttons never reaches the story, here or anywhere.)
+    if ((net || forced) && this.game.uiPid !== undefined && this.game.sameSide?.(this.game.uiPid) === false) {
+      if (!(forced && this.nativeControls.get(key))) this.game.story?.clickGUI(key);
+      return true;
+    }
+    const group = c.val('Group'),
+      tab = yes(c.val('Tab')),
+      theirs = this.elsewhere();
+    if (theirs) {
+      // nothing on this screen changes; the click's effects on the game follow below
+    } else if (tab) s.selected = !(s.selected && yes(c.val('Toggle')));
+    else {
+      s.selected = true;
+      clearTimeout(s.release);
+      s.release = setTimeout(() => {
+        s.selected = false;
+        this.apply(key);
+      }, 200);
+    }
+    if (!theirs && tab && s.selected && group)
+      for (const [n, t] of this.states) {
+        const other = this.comps.get(n);
+        if (n === key || !t.selected || other?.val('Group') !== group || !yes(other.val('Tab'))) continue;
+        t.selected = false;
+        this.apply(n);
+        if (!net) this.handlers?.get(n)?.(n, { unselect: true });
+      }
+    this.apply(key);
+    const native = forced && this.nativeControls.get(key);
+    // A script pressing a view-only button (the galaxy map's display filters) for a player's click presses it on that
+    // player's screen only; the other players keep their own filters.
+    const clicker = this.game.uiPid;
+    if (native && VIEW_KEYS.test(key) && clicker !== undefined && clicker !== this.game.localPid) return true;
+    if (native) {
+      this.forcedNativeDepth++;
+      try {
+        native.click();
+      } finally {
+        this.forcedNativeDepth--;
+      }
+      return true;
+    }
+    if (!forced && !net) this.game.audio?.play(c.val('Click_SFX') || 'GUI_Button_Press_2_SFX');
+    if (!forced && !net && key === 'B_OPTION_G') this.game.toggleMenu();
+    if (key === 'B_FAST_FORWARD' && !net) this.game.setFastForward?.(tab ? s.selected : !this.game.fastForward);
+    // a vote button casts the clicking player's own vote, from that player's machine
+    if (!theirs) this.game.pendingBattle?.click(key);
+    if (key === 'ATTACK_BUTTON' && this.game.pauseShellOpen) this.game.setUserPaused(false);
+    if (key === 'B_DROID_HELP' && !net) this.game.galacticLog?.toggle();
+    if ((key === 'HACK_CLOSE' || key === 'HACK_HACK') && !this.game.hackPanel?.open) this.visibility('hack_shell', false);
+    if (key === 'B_STORY_ARC_G' && !net) {
+      this.game.storyButtonFlash?.(false);
+      if (this.game.storyDialog?.opened) this.game.storyDialog.close();
+      else this.game.storyDialog?.showSummary();
+    }
+    this.game.story?.clickGUI(key);
+    return true;
+  }
+
+  pick(clientX, clientY) {
+    const scale = this.game.overlayScale(),
+      modal = this.modal;
+    let best = null,
+      depth = -Infinity;
+    for (const rec of this.controls.values()) {
+      const { shell, mesh, name } = rec,
+        s = this.state(name);
+      if (!s.visible || !s.enabled || mesh.noCollision || shell.root.hidden || (modal && !shell.dialog)) continue;
+      const anim = shell.boneDelta && mesh.bone !== undefined ? shell.boneDelta(mesh.bone) : [0, 0],
+        extra = shell.offsets?.get(name) || [0, 0],
+        moved = [anim[0] + extra[0], anim[1] + extra[1]];
+      const x = (shell.centered ? (clientX - parseFloat(shell.root.style.left)) / scale : clientX / scale) - moved[0];
+      const y = (shell.centered ? (parseFloat(shell.root.style.top) - clientY) / scale : (innerHeight - clientY) / scale) - moved[1];
+      for (let i = 0; i < mesh.indices.length; i += 3) {
+        const a = mesh.verts[mesh.indices[i]],
+          b = mesh.verts[mesh.indices[i + 1]],
+          c = mesh.verts[mesh.indices[i + 2]];
+        const den = (b.y - c.y) * (a.x - c.x) + (c.x - b.x) * (a.y - c.y);
+        if (Math.abs(den) < 1e-10) continue;
+        const u = ((b.y - c.y) * (x - c.x) + (c.x - b.x) * (y - c.y)) / den,
+          v = ((c.y - a.y) * (x - c.x) + (a.x - c.x) * (y - c.y)) / den;
+        if (u < 0 || v < 0 || u + v > 1) continue;
+        const z = u * (a.z || 0) + v * (b.z || 0) + (1 - u - v) * (c.z || 0);
+        if (z > depth + 1e-6) {
+          best = rec;
+          depth = z;
+        }
+      }
+    }
+    return best;
+  }
+  setHover(rec) {
+    if (this.hover === rec) return;
+    if (this.hover) {
+      this.hover.hover = false;
+      this.apply(this.hover.name);
+    }
+    this.hover = rec;
+    if (rec) {
+      rec.hover = true;
+      this.game.audio?.play(rec.c.val('Mouse_Over_SFX'));
+      this.apply(rec.name);
+    }
+  }
+  hoverAt(x, y) {
+    this.setHover(this.pick(x, y));
+  }
+
+  outline(scale) {
+    if (this.outlines.has(scale)) return this.outlines.get(scale).id;
+    const ns = 'http://www.w3.org/2000/svg',
+      id = 'script-outline-' + this.outlines.size;
+    const f = document.createElementNS(ns, 'filter');
+    f.id = id;
+    f.setAttribute('x', '-20%');
+    f.setAttribute('y', '-50%');
+    f.setAttribute('width', '140%');
+    f.setAttribute('height', '200%');
+    const morph = document.createElementNS(ns, 'feMorphology');
+    morph.setAttribute('in', 'SourceAlpha');
+    morph.setAttribute('operator', 'dilate');
+    morph.setAttribute('radius', scale / this.game.overlayScale());
+    morph.setAttribute('result', 'edge');
+    const flood = document.createElementNS(ns, 'feFlood');
+    flood.setAttribute('flood-color', 'black');
+    flood.setAttribute('result', 'black');
+    const comp = document.createElementNS(ns, 'feComposite');
+    comp.setAttribute('in', 'black');
+    comp.setAttribute('in2', 'edge');
+    comp.setAttribute('operator', 'in');
+    comp.setAttribute('result', 'outline');
+    const merge = document.createElementNS(ns, 'feMerge');
+    for (const src of ['outline', 'SourceGraphic']) {
+      const n = document.createElementNS(ns, 'feMergeNode');
+      n.setAttribute('in', src);
+      merge.appendChild(n);
+    }
+    f.append(morph, flood, comp, merge);
+    this.filterDefs.appendChild(f);
+    this.outlines.set(scale, { id, morph });
+    return id;
+  }
+
+  apply(name) {
+    const key = String(name).toUpperCase(),
+      s = this.state(key),
+      shell = this.shells.get(key),
+      rec = this.controls.get(key);
+    if (shell) {
+      const opening = shell.root.hidden && s.visible;
+      shell.root.hidden = !s.visible;
+      if (opening) snapNativeText(shell.root);
+    }
+    if (!rec) {
+      for (const el of this.game.ui.root.querySelectorAll('[data-control]'))
+        if (el.dataset.control.toUpperCase() === key) {
+          el.hidden = !s.visible;
+          // A script lock adds to the command bar's own disabled state (a full queue, too few credits), never clears it.
+          el.classList.toggle('dis', !s.enabled || !!el._barDisabled);
+          if ('disabled' in el) el.disabled = !s.enabled;
+        }
+      return;
+    }
+    const { b, art, text, c } = rec;
+    const opening = b.hidden && s.visible;
+    b.hidden = !s.visible;
+    b.disabled = !s.enabled;
+    b.setAttribute('aria-pressed', String(s.selected));
+    this.paintText(rec, s.text);
+    b.setAttribute('aria-label', s.text || b.title || name);
+    if (opening) snapNativeText(text);
+    const color = pair(c.val('Text_Color') || '255 255 255 255');
+    text.style.color = s.textColor || `rgba(${color.slice(0, 3).join(',')},${(color[3] ?? 255) / 255})`;
+    const scale = c.num('Scale', 1);
+    const normal = s.icon ?? token(c, 'Icon_Texture_Name'),
+      overlay = !s.enabled
+        ? token(c, 'Disabled_Texture_Name')
+        : s.selected
+          ? token(c, 'Selected_Texture_Name')
+          : rec.hover
+            ? token(c, 'Mouse_Over_Texture_Name')
+            : '';
+    const artKey = [normal, overlay, token(c, 'Blank_Texture_Name'), scale, s.enabled, s.tint.join(','), s.layerTint?.join(',')].join('|');
+    if (rec.artKey === artKey) return;
+    rec.artKey = artKey;
+    art.replaceChildren();
+    const swap = yes(c.val('Swap_Texture'));
+    const replaced = swap && overlay;
+    for (const [image, kind] of [
+      [token(c, 'Blank_Texture_Name'), 'blank'],
+      [replaced ? '' : normal, 'icon'],
+      [overlay, 'overlay']
+    ]) {
+      const url = iconUrl(image),
+        r = iconCanvasRect(image);
+      if (!url || !r) continue;
+      const tint = kind === 'icon' ? s.tint : s.layerTint || [1, 1, 1, 1];
+      const additive =
+        kind === 'icon'
+          ? yes(c.val('Draw_Additive'))
+          : kind === 'overlay' && s.enabled && !swap && (!s.selected || !yes(c.val('Selected_Alpha')));
+      const tinted = !additive && tint.slice(0, 3).some(v => v !== 1) ? this.game.tinted(image, tint.slice(0, 3)) : null;
+      const picture = additive ? iconAdditiveUrl(image, tint) : tinted ? tinted.toDataURL() : url;
+      const i = document.createElement('span');
+      i.style.cssText = `position:absolute;left:${(-r.w * scale) / 2}px;top:${(-r.h * scale) / 2}px;width:${r.w * scale}px;height:${r.h * scale}px;background:${css(picture)} center / 100% 100% no-repeat`;
+      i.style.opacity = String(tint[3] ?? 1);
+      if (additive) i.style.mixBlendMode = 'plus-lighter';
+      art.appendChild(i);
+    }
+  }
+
+  paintText(rec, value) {
+    setComponentText(rec.text, rec.c, value, { scale: this.game.overlayScale() });
+  }
+  sizeText(rec) {
+    this.paintText(rec, this.state(rec.name).text);
+  }
+  resize() {
+    const scale = this.game.overlayScale();
+    const offset = this.offset || [0, 0];
+    for (const shell of this.shells.values())
+      if (shell) {
+        const o = shell.manual || offset;
+        Object.assign(shell.root.style, {
+          left: innerWidth / 2 + (0.5 + (shell.offsetX ? Math.floor(o[0]) : 0)) * scale + 'px',
+          top: innerHeight / 2 - (0.5 + (shell.offsetY ? Math.floor(o[1]) : 0)) * scale + 'px',
+          transform: `scale(${scale})`
+        });
+      }
+    for (const rec of this.controls.values()) this.sizeText(rec);
+    for (const [s, f] of this.outlines) f.morph.setAttribute('radius', s / scale);
+  }
+  place(name, offset) {
+    const shell = this.shells.get(String(name).toUpperCase());
+    if (!shell) return;
+    shell.manual = offset;
+    this.resize();
+  }
+
+  play(name, at = 0, loop = false) {
+    const key = String(name).toUpperCase(),
+      shell = this.shells.get(key),
+      a = shell?.anim;
+    if (!a) return;
+    const bones = shell.model.bones,
+      run = (shell.run = (shell.run || 0) + 1),
+      start = performance.now() - (at / a.fps) * 1000;
+    if (!at) shell.stopped = false;
+    const step = () => {
+      if (this.shells.get(key) !== shell || shell.run !== run) return;
+      let f = ((performance.now() - start) / 1000) * a.fps;
+      if (loop && !shell.stopped && a.frames > 1) f %= a.frames - 1;
+      f = Math.min(f, Math.max(0, a.frames - 1));
+      const [f0, f1] = frameKeys(a, f, false),
+        k = f - Math.floor(f);
+      const local = new Map();
+      for (const t of a.tracks) {
+        const i = t.index >= 0 && bones[t.index]?.name === t.name ? t.index : bones.findIndex(b => b.name === t.name),
+          m = bones[i]?.matrix;
+        if (i < 0 || !m) continue;
+        let x = t.offset[0],
+          y = t.offset[1];
+        if (t.trans) {
+          const d = t.trans,
+            p = f0 * t.transStride + t.transAt,
+            q = f1 * t.transStride + t.transAt;
+          x += t.scale[0] * (d[p] + (d[q] - d[p]) * k);
+          y += t.scale[1] * (d[p + 1] + (d[q + 1] - d[p + 1]) * k);
+        }
+        local.set(i, [x - m[3], y - m[7]]);
+      }
+      const delta = i => {
+        let x = 0,
+          y = 0;
+        for (let j = i, n = 0; j >= 0 && n < 64; j = bones[j].parent, n++) {
+          const v = local.get(j);
+          if (v) {
+            x += v[0];
+            y += v[1];
+          }
+        }
+        return [x, y];
+      };
+      shell.boneDelta = delta;
+      for (const el of shell.root.querySelectorAll('[data-bone]')) {
+        const [x, y] = delta(+el.dataset.bone);
+        el.style.translate = x || y ? `${x}px ${-y}px` : '';
+      }
+      if ((loop && !shell.stopped) || f < a.frames - 1) requestAnimationFrame(step);
+    };
+    step();
+  }
+
+  elements(name) {
+    const key = String(name).toUpperCase(),
+      out = [];
+    const rec = this.controls.get(key);
+    if (rec) out.push(rec.b);
+    const shell = this.shells.get(key);
+    if (shell) out.push(shell.root);
+    if (!out.length)
+      for (const el of this.game.ui?.root?.querySelectorAll?.('[data-control]') || [])
+        if (el.dataset.control.toUpperCase() === key) out.push(el);
+    return out;
+  }
+  color(name, r, g, b, a) {
+    const s = this.state(name),
+      unit = v => Math.max(0, Math.min(1, Number.isFinite(+v) ? +v : 1));
+    s.tint = [unit(r), unit(g), unit(b), unit(a ?? 1)];
+    this.apply(name);
+  }
+  textColor(name, r, g, b, a) {
+    const unit = v => Math.max(0, Math.min(1, Number.isFinite(+v) ? +v : 1));
+    const color = `rgba(${[r, g, b].map(v => Math.round(unit(v) * 255)).join(',')},${unit(a ?? 1)})`;
+    this.state(name).textColor = color;
+    const rec = this.controls.get(String(name).toUpperCase());
+    if (rec) rec.text.style.color = color;
+  }
+  flash(name, perpetual, duration, count) {
+    this.stopFlash(name);
+    const key = String(name).toUpperCase(),
+      marks = [];
+    for (const el of this.elements(key)) {
+      const f = document.createElement('span');
+      f.className = 'story-flash';
+      f.style.cssText =
+        'position:absolute;inset:0;pointer-events:none;mix-blend-mode:plus-lighter;background:rgba(255,255,255,.6);animation:tutorial-flash 0.5s linear infinite';
+      if (getComputedStyle(el).position === 'static') el.style.position = 'relative';
+      el.appendChild(f);
+      marks.push(f);
+    }
+    const entry = { marks, timer: 0 };
+    if (!perpetual && +duration > 0) entry.timer = setTimeout(() => this.stopFlash(key), +duration * 1000);
+    (this.flashes ||= new Map()).set(key, entry);
+  }
+  stopFlash(name) {
+    const key = String(name).toUpperCase(),
+      entry = this.flashes?.get(key);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    for (const f of entry.marks) f.remove();
+    this.flashes.delete(key);
+  }
+  blink(name, on) {
+    for (const el of this.elements(name)) el.style.animation = on ? 'tutorial-flash 0.8s steps(2, jump-none) infinite' : '';
+  }
+  stopAnim(name) {
+    const key = String(name).toUpperCase(),
+      shell = this.shells.get(key),
+      a = shell?.anim;
+    if (!a) return;
+    shell.stopped = true;
+    this.play(key, a.frames);
+  }
+
+  get modal() {
+    return [...this.shells.values()].some(s => s?.dialog && !s.root.hidden);
+  }
+  dispose() {
+    for (const s of this.shells.values()) s?.root.remove();
+    this.filterDefs.remove();
+  }
+}
