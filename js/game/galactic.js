@@ -1,0 +1,4780 @@
+import { expansion } from '../edition.js';
+import { ridesFlagship } from './campaignbattle.js';
+import { readLinkedTactical, tacticalMapLoad, takeStoryMap } from './linktactical.js';
+import { switchTarget } from './switchsides.js';
+import { applyCampaignSettings, applyGroundAutoResolve } from './campaignsettings.js';
+import { loadBlackMarket, completePurchase } from './blackmarket.js';
+import { launchLinkedMission, returnLinkedMission, linkedMissionVictory, abortLinkedMission } from './linkedmission.js';
+import { preloadLinkedPlots, resolveNetLinked } from './linkednet.js';
+import { galacticLight } from './galacticlighting.js';
+import { pauseGalactic, userPauseGalactic } from './galacticpause.js';
+import {
+  prepareComponentFonts,
+  componentFont,
+  loadComponentFont,
+  nativeTextMask,
+  nativeTextPixels,
+  settleNativeFonts
+} from '../nativefont.js';
+import { onLanguageChange } from '../language.js';
+import { dialogFontPixels, uiTextHeight } from './dialogtext.js';
+import { roundAway } from './bounty.js';
+import { showSplash, hideSplash } from '../splash.js';
+
+import * as THREE from 'three';
+import { BenchOverlay } from '../benchoverlay.js';
+import { db, switchLanguage, categoryMask } from '../gamedata.js';
+import { loadModel, planetLighting, lighting, updateBillboards, planetClock, programSources, setPlanetTextureCap } from '../model.js';
+import { env as gpuEnv, wantGPU } from '../gpu/env.js';
+import { loadTexture, capTexture } from '../dds.js';
+import { RouteBatches } from './routebatch.js';
+import { loadALA, animName, AnimState } from '../ala.js';
+import { fontFamily, loadGameFonts } from '../fonts.js';
+import { fontPixels } from '../fontpolicy.js';
+import { gfx, pixelRatio, gammaOn, frameCap, FrameGate } from '../gfx.js';
+import { loadCampaignData, startingGalaxy, snapshotGalaxy, applyGalaxy, stampIds, PLANET_RADIUS, isHumanFaction, onOrbit, placeStartingForce, nameGalacticUnits } from './galaxy.js';
+import { GalacticNet, orders, runCommand, galaxyHash, recordRef } from './galacticnet.js';
+import { MpBattles } from './galacticmpbattle.js';
+import { seedSim, simSeed } from './simrandom.js';
+import { startUnitNames, unitNameField } from './unitnames.js';
+import { openDialog } from './dialogs.js';
+import { STRATEGIC_FRAMES } from './galacticspeed.js';
+import { embarkGround, canLand, landFriendly, invasionForces, applyInvasionResult, spaceBattleType, carriedCompany, companySpaceForm, onLanded } from './invasion.js';
+import { orderMove, stepFleets, LOGIC_FPS, baseSpeed, blocks, bribeQuote, pullIn } from './fleets.js';
+import { canBribe } from './galacticbribe.js';
+import { reachableFleetPlanets, transferFleetUnits, dropOverviewUnits, aiPathfinder } from './fleetmanagement.js';
+import { humanReach, allied as routeAllied } from './humanroute.js';
+import { iconCanvasRect, iconAtlas } from '../icons.js';
+import { loadHudAssets } from './hud.js';
+import { GalacticBar, loadGalacticHudAssets } from './galactichud.js';
+import { PlanetOverview, loadOverviewAssets } from './planetoverview.js';
+import { BaseLayout, loadBaseLayoutAssets } from './baselayout.js';
+import { MarketPanel, loadMarketAssets } from './blackmarketpanel.js';
+import { stepCorruption, executeCorruption, choicesOf } from './galacticcorruption.js';
+import { CorruptionVisuals } from './corruptionvisuals.js';
+import { slotFor, activateSlot, isHero, SLOTS } from './abilityslots.js';
+import { isRaidForce, raidCapable, RAID_SLOT } from './raid.js';
+import { relation, hidden } from './galacticrelation.js';
+import { orbitPanes } from './orbitpanes.js';
+import { TooltipGate } from './tooltipgate.js';
+import { Pointers } from './pointers.js';
+import { sellRecord } from './galacticsell.js';
+import { executeSlice } from './galacticslicer.js';
+import { battleUpgrades } from './planetabilities.js';
+import { CorruptionPanel, loadCorruptionAssets } from './corruptionpanel.js';
+import { SlicePanel, loadSliceAssets } from './slicepanel.js';
+import { HackPanel, loadHackAssets } from './hackpanel.js';
+import { snapshot, putSave } from './savegame.js';
+import { galacticBenchmark, aiActivity, activityText, commandCount, unitCount } from './galacticbenchmark.js';
+import { executeHack } from './galactichack.js';
+import { SabotagePanel, loadSabotageAssets } from './sabotagepanel.js';
+import { sabotageStructure } from './galacticsabotage.js';
+import { GalacticRadar, loadGalacticRadarAssets } from './galacticradar.js';
+import { CHAT_MAX, chatText } from './netgame.js';
+import { PlanetInfo } from './planetinfo.js';
+import { ScriptUI } from './scriptui.js';
+import { GalacticStoryHost } from './galacticstory.js';
+import { storyMoviesDone } from './storyrewards.js';
+import { constructStory } from './galacticbattleevents.js';
+import { GalacticScreenText } from './galacticscreentext.js';
+import { GalacticStoryDialog } from './galacticstorydialog.js';
+import { GalacticMovies } from './galacticmovies.js';
+import { GalacticLog } from './galacticlog.js';
+import { GalacticSearch } from './galacticsearch.js';
+import { Menus } from './menus.js';
+import { stepIncome, orbitFleets, cycleNumber, creditCap } from './galacticeconomy.js';
+import { GalacticAI } from './galacticai.js';
+import { GalacticBattles } from './galacticbattles.js';
+import { packContrast, orbitBombingRun } from './galacticautoresolve.js';
+import { PendingBattle, PENDING_SHELLS, battleLine } from './galacticpending.js';
+import { GalacticVictory } from './galacticvictory.js';
+import { destroyedPlanetModel, destroyPlanet, hasPlanetDestruction } from './planetdestruction.js';
+import { campaignScore } from './campaignscore.js';
+import { ParticleManager, loadParticles } from '../particles.js';
+import { stepProduction, populationUsed, populationCap, queueUnit, cancelProduction, ownedTypes, onProductionEvent } from './galacticproduction.js';
+import {
+  stepVisibility,
+  stepOtherVisibility,
+  intelligence,
+  displayOwner,
+  displayIncome,
+  connectionOwner,
+  visibleTransit,
+  strategicStealth,
+  unitVisible,
+  VIS
+} from './galacticfog.js';
+import { routeStyle, routeSettings, routeAxes } from './galacticroutes.js';
+import { placeGalacticModel, renderGalacticScenes } from './galacticscenes.js';
+import { GalacticModelFade } from './galacticfade.js';
+import { strategicIndex, strategicMultiplier } from './galacticspeed.js';
+import { FleetLines } from './fleetlines.js';
+import { stepPolitics, onControllerChange, politicalGroups } from './galacticpolitics.js';
+import { stepDetection } from './galacticdetect.js';
+import { setComponentText } from './componenttext.js';
+import { snapNativeText } from '../nativefont.js';
+import { stageStart } from './transit.js';
+import { startStrategicMusic } from './galacticmusic.js';
+import { stepDualFlash } from './tutorialrewards.js';
+import { TacticalMovies } from './tacticalmovies.js';
+import { pressed, held, edgePan, mouseBind, scrollRate } from './keybinds.js';
+import { DoubleClick } from './doubleclick.js';
+import { planetMaxStarbase, planetMaxGroundSlots } from './planetstats.js';
+import { releaseRenderer } from '../rendererrelease.js';
+import { plainGlobalValues, takeBattleGlobalValues } from './globalvalues.js';
+
+// the planet labels on the galaxy map show income with its sign, "+12" or "-3", as in the original game
+const signedIncome = income => {
+  const credits = roundAway(income);
+  return (credits < 0 ? '' : '+') + credits;
+};
+
+const $ = id => document.getElementById(id);
+const SILENT = new Proxy(function () {}, {
+  get: (t, k) => (k === Symbol.toPrimitive ? () => '' : k === 'then' ? undefined : SILENT),
+  apply: () => undefined
+});
+const DEG = Math.PI / 180;
+const PLANET_TEXTURE_CAP = 1024;
+const STORY_SAVE_WAIT_SECONDS = 5;
+const STORY_SAVE_RETRY_SECONDS = 0.25;
+const _pickRay = new THREE.Raycaster(),
+  _pickAt = new THREE.Vector2(),
+  _pickC = new THREE.Vector3(),
+  _pickHit = new THREE.Vector3(),
+  _pickBall = new THREE.Sphere(),
+  _overlayAt = new THREE.Vector3();
+let typeRanks = null,
+  typeRankSize = -1;
+// Position of a type in the game object list, the order fleet tooltips sort their rows by.
+const typeRank = t => {
+  if (!typeRanks || typeRankSize !== db.types.size) {
+    typeRanks = new Map();
+    typeRankSize = db.types.size;
+    let i = 0;
+    for (const x of db.types.values()) {
+      if (!typeRanks.has(x)) typeRanks.set(x, i);
+      i++;
+    }
+  }
+  return typeRanks.get(t) ?? -1;
+};
+const smooth = t => t * t * (3 - 2 * t);
+
+const rgb = s => {
+  const v = String(s || '')
+    .split(/[\s,]+/)
+    .map(parseFloat)
+    .filter(Number.isFinite);
+  return v.length >= 3 ? [v[0] / 255, v[1] / 255, v[2] / 255] : [0.5, 0.5, 0.5];
+};
+
+function scrollVelocity(v, tx, ty, accel, decel) {
+  if (tx || ty) {
+    for (const [key, t] of [
+      ['x', tx],
+      ['y', ty]
+    ]) {
+      if (!t) {
+        v[key] = Math.abs(v[key] / decel) < 0.1 ? 0 : v[key] / decel;
+        continue;
+      }
+      const n = (Math.sign(v[key]) === -Math.sign(t) ? 0 : v[key]) + accel * t;
+      v[key] = t >= 0 ? Math.min(n, t) : Math.max(n, t);
+    }
+    return;
+  }
+  v.x /= decel;
+  v.y /= decel;
+  if (Math.abs(v.x) < 0.1 && Math.abs(v.y) < 0.1) v.x = v.y = 0;
+}
+
+export class GalacticGame {
+  constructor(setup, { audio, progress }) {
+    this.setup = setup;
+    this.audio = audio;
+    this.progress = progress;
+    this.paused = false;
+    this.galacticPauseCount = 0;
+    this.userPaused = false;
+    this.fastForward = false;
+    this.over = false;
+    this.galactic = true;
+    this.speed = strategicMultiplier(strategicIndex());
+    this.uiPauseReasons = new Set();
+    this.controlsLocked = false;
+    this.pendingLinkedTactical = null;
+    this.linkedMission = null;
+    this.modeSuspended = false;
+    try {
+      this.simplifiedFactionColors = !expansion() || localStorage.getItem('swr-simplified-faction-colors') === '1';
+    } catch {
+      this.simplifiedFactionColors = !expansion();
+    }
+    onProductionEvent((kind, p, type) =>
+      this.story?.scoringCall(
+        kind === 'begin' ? 'Galactic_Production_Begin_Event' : 'Galactic_Production_Canceled_Event',
+        this.story.planet(p),
+        this.story.type(type)
+      )
+    );
+    try {
+      this.autoResolveOption = localStorage.getItem('swr-auto-resolve') === '1';
+    } catch {
+      this.autoResolveOption = false;
+    }
+    this.idlers = [];
+    this.planetViews = [];
+    this.fleetLoading = new WeakSet();
+    this.selected = -1;
+    this.hover = -1;
+    this.planetInfo = new PlanetInfo(this);
+    this.hudTimer = 0;
+    this.keys = new Set();
+    this.dragFleet = null;
+    this.dragGround = undefined;
+    this.dragReach = null;
+    this.stackDown = null;
+    this.frame = this.frame.bind(this);
+    this.life = new AbortController();
+  }
+
+  listen(ev, fn, opts) {
+    addEventListener(ev, fn, { ...(typeof opts === 'boolean' ? { capture: opts } : opts), signal: this.life.signal });
+  }
+
+  dispose() {
+    this.modeSuspended = true;
+    this.over = true;
+    this.countdownBox?.remove();
+    this.life.abort();
+    this.overview?.cancelDrag();
+    this.unsubscribeLanguage?.();
+    this.speechStoryDone?.();
+    for (const part of [this.story, this.ai, this.storyDialog, this.galacticLog, this.locationUI, this.movies, this.scriptUI, this.screenText]) {
+      try {
+        part?.dispose?.();
+      } catch (e) {
+        console.warn('galaxy dispose', e);
+      }
+    }
+    this.ui?.destroy?.();
+    if (this.menus) while (this.menus.stack.length) this.menus.stack.pop().close();
+    this.disposeParticles();
+    const R = this.renderer;
+    if (R?.isWebGLRenderer) {
+      releaseRenderer(R);
+      R.dispose();
+      R.forceContextLoss();
+    } else R?.dispose?.();
+    if (window.game === this) window.game = null;
+  }
+
+  async start() {
+    const P = this.progress,
+      C = db.constants;
+    $('lobby').classList.add('hidden');
+    showSplash();
+    P('Reading the campaigns', 0);
+    const data = (this.data = await loadCampaignData());
+    await loadBlackMarket();
+    if (this.setup.net) seedSim(this.setup.seed >>> 0);
+    const want = String(this.setup.campaign || '').toUpperCase();
+    let camp =
+      data.campaigns.get(want) ||
+      [...data.campaigns.values()].find(c => c.name.toUpperCase().includes(want)) ||
+      [...data.campaigns.values()][0];
+    const side = db.faction(this.setup.faction);
+    if (camp && side && !this.setup.net) {
+      const set = camp.str('Campaign_Set').toUpperCase();
+      camp =
+        [...data.campaigns.values()].find(
+          c => c.str('Campaign_Set').toUpperCase() === set && c.str('Starting_Active_Player').toUpperCase() === side.name.toUpperCase()
+        ) || camp;
+    }
+    if (!camp) throw new Error('this game data has no campaign');
+    const g = (this.galaxy = startingGalaxy(data, camp));
+    if (this.setup.restore) applyGalaxy(g, this.setup.restore);
+    else if (this.setup.campaignSettings) applyCampaignSettings(g, this.setup.campaignSettings, camp.str('Starting_Active_Player'));
+    // the lobby's "auto-resolve all ground battles" choice; a save from before it existed keeps the old prompt
+    applyGroundAutoResolve(g, this.setup);
+    // a save goes on with the names it was dealing; a new galactic game starts a new deal
+    if (!this.setup.restore?.unitNames) startUnitNames(this.setup.seed ?? simSeed());
+    nameGalacticUnits(g);
+    if (this.setup.net) {
+      this.multiplayerGalaxy(g);
+      stampIds(g);
+    }
+    g.budgetCreditChange = (owner, amount) => this.ai?.creditChange?.(owner, amount);
+    g.storyEntry = (fleet, planet) => !!this.story?.entryAllowed?.(fleet, planet);
+    g.onBounce = (fleet, to) => this.story?.fleetBounced?.(fleet, g.planets[to]);
+    g.onDepart = f => {
+      if (visibleTransit(g, f, this.me)) this.audio?.play?.('Galactic_Fleet_Hyperspace');
+    };
+    this.victory = new GalacticVictory(this);
+    this.me = this.setup.net ? this.localFaction : db.faction(g.active)?.name || g.players[0]?.faction;
+    stepVisibility(g, this.me);
+    this.filters = g.displayFilters || 0;
+
+    const num = (k, d) => C.num(k, d),
+      vec = (k, d) => {
+        const v = C.vec(k, d);
+        return [v[0] ?? d[0], v[1] ?? d[1], v[2] ?? d[2]];
+      };
+    this.cam = {
+      pitch: num('GMC_InitialPitchAngleDegrees', -30),
+      zoomPitch: num('GMC_ZoomedPitchAngleDegrees', -35),
+      pull: num('GMC_InitialPullbackDistance', 700),
+      zoomPull: num('GMC_ZoomedPullbackPlanetRadiusFraction', 3),
+      zoomOffset: vec('GMC_ZoomedPositionOffsetPlanetRadiusFractions', [0, 0, 1.05]),
+      zoomTime: num('GMC_ZoomTime', 0.65),
+      plane: num('Galactic_Scroll_Plane', 10),
+      dragFactor: num('Galactic_Right_Button_Scroll_Speed_Factor', 0.25),
+      light: num('Galactic_Zoom_Light_Level', 0.5),
+      lightOut: C.vec('Galactic_Zoom_Out_Light_Angle', [0, 160, 58]),
+      lightIn: C.vec('Galactic_Zoom_In_Light_Angle', [0, 235, 18])
+    };
+    const home = g.players.find(p => p.faction === this.me)?.home ?? -1,
+      hp = g.planets[home];
+    this.view = {
+      x: hp ? hp.pos[0] : 0,
+      y: hp ? hp.pos[1] : 0,
+      z: this.cam.plane,
+      zoom: 0,
+      dir: 0,
+      planet: -1,
+      yaw: 0,
+      pull: this.cam.pull,
+      pullTo: this.cam.pull
+    };
+    const mySlot = this.setup.net
+      ? (this.setup.players || []).findIndex(p => p.human && (p.peer === this.setup.net.me || p.peers?.includes(this.setup.net.me)))
+      : -1;
+    if (this.setup.restore && this.setup.restore.view && (!this.setup.net || this.setup.restoreSlot === mySlot))
+      Object.assign(this.view, this.setup.restore.view, { zoom: 0, dir: 0, planet: -1 });
+    this.view.pullTo = this.view.pull;
+    this.bounds = this.planetBounds();
+
+    let renderer = null;
+    if (wantGPU()) {
+      gpuEnv.programSources = programSources;
+      gpuEnv.lighting = lighting;
+      const { GPURenderer } = await import('../gpu/renderer.js');
+      renderer = await GPURenderer.create().catch(e => {
+        console.warn('webgpu', e);
+        return null;
+      });
+    }
+    renderer ||= new THREE.WebGLRenderer({ antialias: gfx.aa !== false, powerPreference: 'high-performance' });
+    this.renderer = renderer;
+    renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
+    renderer.setPixelRatio(pixelRatio());
+    $('view').appendChild(renderer.domElement);
+    gammaOn(renderer.domElement);
+    this.scene = new THREE.Scene();
+    this.backgroundScene = new THREE.Scene();
+    this.midgroundScene = new THREE.Scene();
+    this.midforegroundScene = new THREE.Scene();
+    this.camera = new THREE.PerspectiveCamera(45, 1, 1, 20000);
+    this.camera.up.set(0, 0, 1);
+    lighting.sunColor.value.setRGB(0.5, 0.5, 0.5);
+    lighting.sunSpecular.value.setRGB(1, 1, 1);
+    lighting.ambient.value.setRGB(0.05, 0.05, 0.05);
+    lighting.fillColor.value.setRGB(0, 0, 0);
+    lighting.fillColor2.value.setRGB(0, 0, 0);
+    lighting.shadowTint.value.setRGB(-1, -1, -1);
+    for (const key of Object.keys(planetLighting)) planetLighting[key].value.copy(lighting[key].value);
+
+    P('Placing the planets', 0.1);
+    await loadGameFonts().catch(() => null);
+    let done = 0;
+    setPlanetTextureCap(PLANET_TEXTURE_CAP);
+    await Promise.all(
+      g.planets.map(async (p, i) => {
+        const file = destroyedPlanetModel(p);
+        const inst = file && (await loadModel(file, { alts: p.background ? false : [0, 1, 2] }).catch(() => null));
+        if (inst) {
+          placeGalacticModel(inst.root, p);
+          new GalacticModelFade(inst, p.type, p.type.bool('In_Background'));
+          const scene = p.type.bool('In_Background')
+            ? this.backgroundScene
+            : p.type.bool('In_Midground')
+              ? this.midgroundScene
+              : p.type.bool('In_Midforeground')
+                ? this.midforegroundScene
+                : this.scene;
+          scene.add(inst.root);
+          if (scene === this.scene) inst.root.userData.cull = true;
+          if (p.type.bool('Loop_Idle_Anim_00')) {
+            const a = await Promise.resolve(loadALA(animName(file, 'IDLE'))).catch(() => null);
+            if (a) this.idlers.push(new AnimState(inst, a, { loop: true, speed: p.type.num('Idle_Anim_00_Rate_Mod', 1) }));
+          }
+        }
+        this.planetViews[i] = { inst, name: db.t(p.type.str('Text_ID')) || p.name, show: !p.background };
+        P(`Placing the planets (${++done}/${g.planets.length})`, 0.1 + (0.8 * done) / g.planets.length);
+      })
+    ).finally(() => setPlanetTextureCap(0));
+    this.uploadPlanetTextures().catch(e => console.warn('planet textures', e));
+    this.bounds = this.planetBounds();
+    this.clampPan();
+    this.marker = await loadModel('w_planet_select_neutral.alo').catch(() => null);
+    if (this.marker) {
+      this.marker.root.visible = false;
+      this.scene.add(this.marker.root);
+      this.marker.root.traverse(o => {
+        if (o.isMesh) {
+          const own = o.material.clone();
+          for (const k in o.material.uniforms)
+            if (!['diffuse', 'emissive', 'specular'].includes(k)) own.uniforms[k] = o.material.uniforms[k];
+          o.material = own;
+          o.userData.baseColors = ['diffuse', 'emissive', 'specular'].map(k => o.material.uniforms?.[k]?.value.clone());
+        }
+      });
+      const idle = await Promise.resolve(loadALA(animName('w_planet_select_neutral.alo', 'IDLE'))).catch(() => null);
+      if (idle) {
+        this.markerIdle = new AnimState(this.marker, idle, { loop: true });
+        this.idlers.push(this.markerIdle);
+      }
+    }
+    this.buildRoutes();
+    await this.buildNames();
+    P('Fleets', 0.95);
+    this.fleetViews = new Map();
+    this.mergeFleets();
+    await Promise.all(g.fleets.map(f => this.fleetView(f)));
+
+    P('Galactic command bar', 0.98);
+    const hud = await loadGalacticHudAssets(this.me);
+    if (hud) {
+      this.human = { factionName: this.me };
+      $('hud').classList.remove('hidden');
+      document.body.classList.add('original-hud');
+      await prepareComponentFonts(hud.comps, uiTextHeight());
+      this.ui = new GalacticBar(this, hud);
+      this.scriptUI = new ScriptUI(this, hud);
+      // an open battle prompt is not saved as a dead shell: the battle is asked again after the load
+      g.scriptUISnapshot = () => this.scriptUI.snapshot().map(s => (PENDING_SHELLS.includes(s.name) ? { ...s, visible: false } : s));
+      this.screenText = new GalacticScreenText(this, hud.comps);
+      g.screenTextSnapshot = () => this.screenText.snapshot();
+      this.movies = new GalacticMovies(this, hud);
+      this.radar = new GalacticRadar(this, await loadGalacticRadarAssets(hud));
+      $('minimap').hidden = true;
+    }
+    const overview = await loadOverviewAssets();
+    if (overview) this.overview = new PlanetOverview(this, overview);
+
+    P('Campaign story', 0.99);
+    this.menus = new Menus(this);
+    await this.audio?.speech?.load();
+    this.speechStoryDone = this.audio?.speech?.on('storydone', record => {
+      this.screenText?.show({ id: 'TEXT_SPEECH_' + record.name, remove: true });
+      if (!this.setup.net) {
+        this.story?.speechFinished?.(record.name);
+        this.story?.signal('STORY_SPEECH_DONE', record.name);
+      }
+    });
+    this.storyDialog = new GalacticStoryDialog(this);
+    this.galacticLog = new GalacticLog(this, hud);
+    this.locationUI = new GalacticSearch(this);
+    onOrbit((planet, owner, units, raid) => {
+      if (this.galaxy.planets.includes(planet)) this.story?.fleetEntered?.({ owner, units, raid: raid ? planet.index : undefined }, planet);
+    });
+    onLanded((g, planet, unit) => {
+      if (g === this.galaxy) this.story?.unitLanded?.(planet, unit);
+    });
+    onControllerChange((planet, old, now, bonus) => {
+      if (!this.over) this.planetChangedHands(planet, old, now, bonus);
+    });
+    g.hostSnapshot = () => ({
+      controlsLocked: !!this.controlsLocked,
+      suspendAI: !!this.suspendAI,
+      tutorialPlayer: !!this.tutorialPlayer,
+      scrollLocked: !!this.scrollLocked,
+      planetSelectionLocked: !!this.planetSelectionLocked,
+      ...(this.fleetCombine === false ? { fleetCombine: false } : {}),
+      moviesDisabled: !!this.moviesDisabled,
+      cinematicMode: !!this.cinematicMode,
+      blockedEvents: [...(this.blockedEvents || [])],
+      ...(this.storyMaps ? { storyMaps: { ...this.storyMaps } } : {}),
+      autoresolveLocked: this.pendingBattle ? [...this.pendingBattle.disabled] : g.hostSaved?.autoresolveLocked || [],
+      battles: this.battles ? this.battles.snapshot() : g.hostSaved?.battles || null
+    });
+    const hs = g.hostSaved;
+    if (hs) {
+      this.controlsLocked = hs.controlsLocked;
+      this.suspendAI = hs.suspendAI;
+      this.tutorialPlayer = hs.tutorialPlayer;
+      this.scrollLocked = !!hs.scrollLocked;
+      this.planetSelectionLocked = !!hs.planetSelectionLocked;
+      if (hs.fleetCombine === false) this.fleetCombine = false;
+      this.moviesDisabled = !!hs.moviesDisabled;
+      if (hs.blockedEvents?.length) this.blockedEvents = new Set(hs.blockedEvents);
+      if (hs.storyMaps) this.storyMaps = { ...hs.storyMaps };
+      if (hs.cinematicMode) {
+        this.cinematicMode = true;
+        document.body.classList.add('letterboxed');
+      }
+    }
+    this.story = await GalacticStoryHost.create(this, { warm: false });
+    if (g.scriptUISaved && this.scriptUI) this.scriptUI.restore(g.scriptUISaved);
+    if (g.screenTextSaved && this.screenText) this.screenText.restore(g.screenTextSaved);
+    this.ai = await GalacticAI.create(this);
+    if (this.story?.unwarmed) {
+      this.story.unwarmed = false;
+      await this.story.warm();
+    }
+    this.battles = new GalacticBattles(this);
+    this.pendingBattle = new PendingBattle(this);
+    for (const p of hs?.autoresolveLocked || []) this.pendingBattle.disable(p, true);
+    if (hs?.battles) this.battles.restore(hs.battles);
+    if (this.setup.result) {
+      this.applyResult(this.setup.result);
+      this.galacticBattleChanged();
+      this.ai?.invalidate();
+    }
+    await this.scriptUI?.ready();
+
+    hideSplash();
+    if (this.setup.restore && !this.setup.result && !this.setup.net) this.setUserPaused?.(true);
+    this.bindInput();
+    this.fit();
+    this.unsubscribeLanguage = onLanguageChange(() => this.refreshLanguage(), 2);
+    this.listen('resize', () => this.fit());
+    window.game = this;
+    startStrategicMusic(this);
+    if (this.setup.net) {
+      await preloadLinkedPlots(this);
+      await this.startNet();
+    }
+    this.last = performance.now();
+    requestAnimationFrame(this.frame);
+  }
+
+  get noSave() {
+    return (
+      this.over ||
+      !this.story ||
+      !!this.battle ||
+      !!(this.net && this.pendingBattle?.busy) ||
+      !!this.pendingLinkedTactical ||
+      this.modeSuspended ||
+      !!this.linkedMission ||
+      !!this.ai?.goals?.selecting
+    );
+  }
+
+  saveName() {
+    const g = this.galaxy;
+    return `${db.t(g.campaign.str('Text_ID')) || g.campaign.name} - ${db.t('TEXT_CYCLES') || 'Cycle'} ${cycleNumber(g)}`;
+  }
+
+  galacticSnapshot(name, { version, build }) {
+    const g = this.galaxy,
+      snap = snapshotGalaxy(g);
+    snap.view = this.viewSnap(this.view.x, this.view.y);
+    if (this.story && !snap.storyLua)
+      throw new Error(
+        'The story scripts cannot be saved just now' +
+          (this.story.saveError ? ' (' + this.story.saveError + ')' : '') +
+          '. Try again in a moment.'
+      );
+    const { restore, result, ...setup } = this.setup;
+    return {
+      format: 'sw-revival-save',
+      version,
+      build,
+      saved: new Date().toISOString(),
+      name: name || this.saveName(),
+      mode: 'galactic',
+      setup: { ...setup, campaign: g.campaign.name, faction: g.active },
+      summary: {
+        mode: 'galactic',
+        campaign: g.campaign.name,
+        factions: [this.me],
+        cycle: cycleNumber(g),
+        time: Math.round(g.time || 0)
+      },
+      galaxy: snap
+    };
+  }
+
+  onLoadCampaign(setup) {
+    if (this.setup.net) {
+      this.mpLoad(setup);
+      return;
+    }
+    this.overview?.cancelDrag();
+    this.unsubscribeLanguage?.();
+    this.speechStoryDone?.();
+    this.story?.dispose();
+    this.ai?.dispose();
+    this.storyDialog?.dispose();
+    this.galacticLog?.dispose();
+    this.pointers?.set(null);
+    this.audio?.speech?.clear(false);
+    this.movies?.dispose();
+    this.storyMovie?.dispose();
+    stageStart({ ...setup, players: [], teamFactions: [] });
+  }
+
+  mpLoad(request) {
+    const key = x => String(x || '').toUpperCase(),
+      data = this.data,
+      want = key(request.campaign);
+    const camp = data.campaigns.get(want) || [...data.campaigns.values()].find(c => key(c.name).includes(want));
+    if (!camp) {
+      this.message(`The campaign ${request.campaign} is not in the game data.`);
+      return;
+    }
+    const set = key(camp.str('Campaign_Set')),
+      variants = [...data.campaigns.values()].filter(c => key(c.str('Campaign_Set')) === set);
+    const variant = f => variants.find(c => key(c.str('Starting_Active_Player')) === key(f));
+    const sides = db.faction(request.faction)?.name;
+    const hostWas = key((this.setup.players || []).find(p => p.peer === 0)?.faction);
+    const players = (this.setup.players || []).map((p, i) =>
+      !p.human || p.left
+        ? p
+        : { ...p, faction: (p.peer !== 0 && (this.menuFactions?.[i] || (key(p.faction) !== hostWas && p.faction))) || sides || p.faction }
+    );
+    const humanTypes = Object.fromEntries(
+      players
+        .filter(p => p.human)
+        .map(p => [
+          key(p.faction),
+          variant(p.faction)
+            ?.tuples('AI_Player_Control')
+            .find(t => key(t[0]) === key(p.faction))?.[1] || 'Human'
+        ])
+    );
+    const { net, restore, result, ...rest } = this.setup;
+    const next = {
+      ...rest,
+      campaign: camp.name,
+      players,
+      humanTypes,
+      singlePlayerCampaign: true,
+      difficulty: request.difficulty || rest.difficulty,
+      ...(request.startingTechLevel !== undefined ? { startingTechLevel: request.startingTechLevel } : {}),
+      seed: (Math.imul((rest.seed >>> 0) ^ 0x27d4eb2d, 33) + 0x165667b1) >>> 0
+    };
+    this.over = true;
+    this.net?.stop();
+    window.parent?.mpGalaxy?.next(next);
+  }
+
+  queueLinkedTactical(params, owner) {
+    if (this.pendingLinkedTactical) return false;
+    const request = readLinkedTactical(this, params);
+    if (!request) return false;
+    if (this.setup.net) request.player = owner || request.attacker;
+    this.pendingLinkedTactical = request;
+    return true;
+  }
+  linkedMissionVictory(winner, flags) {
+    return linkedMissionVictory(this, winner, flags);
+  }
+  returnLinkedTactical(result) {
+    return returnLinkedMission(this, result);
+  }
+  abortLinkedTactical(error) {
+    abortLinkedMission(this, error);
+  }
+
+  setDifficulty(level) {
+    this.setup.difficulty = level;
+    this.ai?.setDifficulty?.(level);
+  }
+  setSpeed(speed) {
+    if (this.net) {
+      if (speed !== this.speed) this.net.lock.setSpeed(speed);
+      return;
+    }
+    this.speed = speed;
+  }
+  disposeParticles() {
+    this.abilityParticles?.dispose();
+    this.abilityParticles = null;
+    for (const m of this.attachedParticles?.values() || []) m.dispose();
+    this.attachedParticles?.clear();
+    this.corruptionVisuals?.dispose();
+  }
+
+  async endCampaign(result) {
+    this.over = true;
+    this.controlsLocked = true;
+    this.planetInfo?.close?.();
+    this.storyDialog?.close();
+    this.galacticLog?.close();
+    this.baseLayout?.close?.();
+    this.marketPanel?.close();
+    this.corruptionPanel?.close();
+    this.slicePanel?.close();
+    this.hackPanel?.close();
+    this.sabotagePanel?.close();
+    this.overview?.hide?.();
+    this.scriptUI?.dispose();
+    this.audio?.speech?.clear(false);
+    this.movies?.stop();
+    this.storyMovie?.stop();
+    this.screenText?.dispose();
+    this.keys.clear();
+    this.mouse.in = false;
+    this.drag = this.dragFleet = null;
+    this.dragGround = undefined;
+    this.dragReach = null;
+    this.disposeParticles();
+    $('hud')?.classList.add('hidden');
+    this.renderer.domElement.hidden = true;
+    this.names.hidden = true;
+    this.paused = true;
+    await campaignScore(this, result);
+    this.victoryMovieChain(result);
+  }
+  victoryMovieChain(result) {
+    if (this.net) return;
+    const faction = db.faction(result.player),
+      pick = name => (this.galaxy.victoryMovies && faction ? faction.str(name, '').trim() : ''),
+      win = pick([3, 6, 7].includes(result.type) ? 'Superweapon_Win_Movie' : 'Generic_Win_Movie'),
+      finale = pick('Finale_Movie'),
+      second = pick('Finale_Movie_2'),
+      post = pick('Post_Credits_Movie');
+    const m = (this.storyMovie ||= new TacticalMovies(this, { missing: new Map() }));
+    m.canvas.style.zIndex = '70';
+    const play = (name, next) => {
+      if (!name) return next();
+      m.play(name, { skippable: true });
+      m.onFinish = next;
+    };
+    const credits = () => {
+      m.play('Credits', { loop: true, skippable: true });
+      m.afterCredits = post ? () => m.play(post, { skippable: true }) : null;
+    };
+    play(win, () => play(finale, () => play(second, credits)));
+  }
+  async planetDestroyed(p) {
+    const pv = this.planetViews[p.index];
+    if (!pv) return;
+    const old = pv.inst;
+    old?.root.removeFromParent();
+    this.idlers = this.idlers.filter(a => a.inst !== old);
+    pv.inst = null;
+    pv.alt = undefined;
+    const file = destroyedPlanetModel(p);
+    pv.destroyedLoad = file ? loadModel(file, { alts: [0, 1, 2] }).catch(() => null) : Promise.resolve(null);
+    const inst = await pv.destroyedLoad;
+    if (inst) {
+      placeGalacticModel(inst.root, p);
+      new GalacticModelFade(inst, p.type, p.background);
+      this.scene.add(inst.root);
+      inst.root.userData.cull = true;
+      pv.inst = inst;
+      if (p.type.bool('Loop_Idle_Anim_00')) {
+        const anim = await Promise.resolve(loadALA(animName(file, 'IDLE'))).catch(() => null);
+        if (anim && pv.inst === inst) this.idlers.push(new AnimState(inst, anim, { loop: true, speed: p.type.num('Idle_Anim_00_Rate_Mod', 1) }));
+      }
+    }
+    this.overview?.refresh();
+    this.ui?.refresh();
+  }
+  async planetAbilityEffect(p, name, bone) {
+    const type = db.type(name),
+      file = type?.str('Space_Model_Name') || type?.str('Land_Model_Name') || name;
+    if (!file) return;
+    const [, definition] = await Promise.all([this.planetViews[p.index]?.destroyedLoad, loadParticles(file)]);
+    if (!definition || this.over) return;
+    this.abilityParticles ||= new ParticleManager(this.scene);
+    const root = this.planetViews[p.index]?.inst,
+      b = root?.boneByName.get(String(bone || '').toUpperCase());
+    const at = b?.getWorldPosition(new THREE.Vector3()) || new THREE.Vector3(...p.pos);
+    this.abilityParticles.burst(file, at.x, at.y, at.z, type?.num('Scale_Factor', 1) || 1, Infinity);
+  }
+  async attachParticle(p, name, bone) {
+    const type = db.type(String(name || '')),
+      file = type?.str('Galactic_Model_Name');
+    if (!file || this.over || !(await loadParticles(file))) return;
+    const scene = type.bool('In_Background')
+      ? this.backgroundScene
+      : type.bool('In_Midground')
+        ? this.midgroundScene
+        : type.bool('In_Midforeground')
+          ? this.midforegroundScene
+          : this.scene;
+    const managers = (this.attachedParticles ||= new Map());
+    let manager = managers.get(scene);
+    if (!manager) {
+      manager = new ParticleManager(scene);
+      managers.set(scene, manager);
+    }
+    const end = (this.galaxy.time || 0) + type.num('Particle_Lifetime_Frames', 0) / LOGIC_FPS,
+      at = new THREE.Vector3();
+    let handle = null;
+    handle = manager.spawn(file, f => {
+      if ((this.galaxy.time || 0) >= end && handle?.emitting) handle.stop();
+      const root = this.planetViews[p.index]?.inst?.root,
+        b = bone && this.planetViews[p.index]?.inst?.boneByName.get(String(bone).toUpperCase());
+      if (b) b.getWorldPosition(at);
+      else at.set(...p.pos);
+      const e = root?.matrixWorld.elements;
+      f.x = at.x;
+      f.y = at.y;
+      f.z = at.z;
+      f.rot = e ? Math.atan2(e[1], e[0]) : 0;
+      f.scale = 1;
+      f.vx = f.vy = 0;
+    });
+  }
+
+  setLanguage(language) {
+    return switchLanguage(language);
+  }
+  async refreshLanguage() {
+    if (this.scriptUI) await prepareComponentFonts(this.scriptUI.comps, uiTextHeight());
+    for (const p of this.galaxy.planets)
+      if (this.planetViews[p.index]) this.planetViews[p.index].name = db.t(p.type.str('Text_ID')) || p.name;
+    await this.warmNameFonts();
+    this.ui?.refreshLanguage();
+    for (const panel of [
+      this.overview,
+      this.baseLayout,
+      this.marketPanel,
+      this.corruptionPanel,
+      this.slicePanel,
+      this.hackPanel,
+      this.sabotagePanel
+    ]) {
+      panel?.reflowText();
+      panel?.refresh();
+    }
+    if (this.baseLayout?.paletteArea) this.baseLayout.paletteArea.setAttribute('aria-label', db.t('TEXT_GROUND_FORCES'));
+    this.scriptUI?.refreshLanguage();
+    this.pendingBattle?.refreshLanguage();
+    this.radar?.refreshLanguage();
+    await this.screenText?.refreshLanguage();
+    await this.galacticLog?.encyclopedia?.refreshLanguage();
+    await settleNativeFonts();
+  }
+  get rate() {
+    return this.fastForward ? 4 : this.speed;
+  }
+  setFastForward(on) {
+    on = !!on && !this.net && !this.paused && !this.over;
+    if (this.fastForward !== on) this.fastForward = on;
+    const ui = this.scriptUI,
+      s = ui?.states?.get('B_FAST_FORWARD');
+    if (s && s.selected !== on) {
+      s.selected = on;
+      ui.apply('B_FAST_FORWARD');
+    }
+  }
+  setUIPause(reason, on) {
+    if (this.uiPauseReasons.has(reason) === on) return;
+    if (on) this.setFastForward(false);
+    if (on) {
+      this.uiPauseReasons.add(reason);
+      this.audio?.speech?.suspend();
+    } else {
+      this.uiPauseReasons.delete(reason);
+      this.audio?.speech?.resume();
+    }
+    this.movies?.setPaused(this.uiPauseReasons.size > 0);
+  }
+  pauseGalactic(on) {
+    if (this.setup.net) return;
+    this.setFastForward(false);
+    pauseGalactic(this, on);
+  }
+  setUserPaused(on) {
+    if (this.net) return;
+    this.setFastForward(false);
+    userPauseGalactic(this, on);
+  }
+  toggleMenu() {
+    this.setFastForward(false);
+    this.menus?.toggle();
+  }
+  benchmark(options) {
+    return galacticBenchmark(this, options);
+  }
+
+  toggleBenchmark() {
+    if (this.bench) {
+      this.bench.dispose();
+      this.bench = null;
+      return;
+    }
+    const since = aiActivity(this);
+    this.bench = new BenchOverlay({
+      label: 'galaxy',
+      result: { galaxy: 'live' },
+      renderer: this.renderer,
+      parent: $('hud') || document.body,
+      shotsLabel: 'dec/cmd',
+      count: () => ({ units: unitCount(this.galaxy), shots: activityText(since()) }),
+      more: () => {
+        const d = since();
+        return { aiDecisions: d.plans, aiCommands: commandCount(d) };
+      }
+    });
+  }
+  message(text) {
+    if (this.galacticLog) this.galacticLog.message(text);
+    else console.info('[galaxy]', text);
+  }
+  showScreenText(request) {
+    this.screenText?.show(request);
+  }
+  removeScreenText() {
+    this.screenText?.removeAll();
+  }
+  showStoryDialog(request) {
+    // A popup that arrives while the story window is already up joins it: in multiplayer the galaxy waits until each
+    // reader closes the window holding it, so it must not be dropped for the one already showing.
+    if (this.storyDialog?.opened) return this.storyDialog.addPopup(request);
+    this.storyDialog?.show(request);
+  }
+  // In multiplayer a story popup holds the galaxy until its readers close it (holdForDialog). Each frame this checks the
+  // holds still have a reason to be on: a popup this player has to read is kept on screen, a popup nobody can show any
+  // more is closed here, and the other players are told who the galaxy is waiting for.
+  watchHolds(now = performance.now()) {
+    if (!this.setup.net || !this.storyDialog) return;
+    const me = this.localPid;
+    if ((this.holdCheckAt ?? -Infinity) > now) return;
+    this.holdCheckAt = now + 1000;
+    const sent = (this.dialogSent ||= new Set()),
+      dialog = this.storyDialog;
+    let waitingOn = null;
+    for (const [id, waiting] of this.holds || []) {
+      if (!waiting.has(me)) {
+        waitingOn ||= waiting;
+        continue;
+      }
+      if (sent.has(id) || dialog.holding?.(id)) continue;
+      const request = this.story?.storyGoals?.find(g => g.id === id);
+      if (!request) {
+        // the goal is gone (a script removed it): there is nothing left to read
+        sent.add(id);
+        this.order?.({ c: 'dialog', id });
+      } else if (dialog.opened) dialog.addPopup(request);
+      else dialog.show(request);
+    }
+    for (const id of sent) if (!this.holds?.has(id)) sent.delete(id);
+    if (waitingOn && !this.holds?.size) waitingOn = null;
+    const who = waitingOn && [...waitingOn].map(i => this.setup.players?.[i]?.name || 'Player').join(', ');
+    if (who && (this.holdToldAt ?? -Infinity) <= now) {
+      this.holdToldAt = now + 15000;
+      this.message(`Waiting for ${who} to read the briefing...`);
+    } else if (!who) this.holdToldAt = -Infinity;
+    if (this.scriptPauses > 0 && !this.holds?.size && (this.scriptPauseToldAt ?? -Infinity) <= now) {
+      this.scriptPauseToldAt = now + 15000;
+      this.message('The campaign script has paused the galaxy.');
+    } else if (!(this.scriptPauses > 0)) this.scriptPauseToldAt = -Infinity;
+  }
+  notifyStoryGoal(request, sound = true) {
+    if (this.storyDialog?.opened) return this.storyDialog.refreshSummary();
+    this.storyButtonFlash(true);
+    const faction = db.faction(this.me);
+    this.galacticLog?.message(db.t(faction?.str('Default_Transmission_Message')), { urgent: true, sfx: faction?.str('SFXEvent_HUD_Advisor_Urgent') || '' });
+    if (sound) this.audio?.play(faction?.str('SFXEvent_Mission_Added'));
+  }
+  storyButtonFlash(on) {
+    const el = this.scriptUI?.controls?.get('B_STORY_ARC_G')?.b;
+    if (!el) return;
+    el.querySelector(':scope > .story-flash')?.remove();
+    if (!on) return;
+    const f = document.createElement('span');
+    f.className = 'story-flash';
+    f.style.cssText = 'position:absolute;inset:0;pointer-events:none;mix-blend-mode:plus-lighter;background:rgba(255,255,255,.6);animation:tutorial-flash 0.5s linear infinite';
+    if (getComputedStyle(el).position === 'static') el.style.position = 'relative';
+    el.appendChild(f);
+  }
+  updateStoryButton() {
+    const ui = this.scriptUI;
+    if (!ui?.controls?.has('B_STORY_ARC_G')) return;
+    const m = this.movies,
+      movie = !!m?.active && m.canvas?.dataset.movie !== 'Light_Loop',
+      on = !!this.story?.storyGoals?.length && !movie;
+    if (this.storyButtonOn === on) return;
+    this.storyButtonOn = on;
+    ui.enable('B_STORY_ARC_G', on);
+  }
+
+  planetBounds() {
+    const ps = this.galaxy.planets.filter(p => !p.background);
+    if (!ps.length) return { x0: 0, x1: 0, y0: 0, y1: 0 };
+    let x0 = Infinity,
+      x1 = -Infinity,
+      y0 = Infinity,
+      y1 = -Infinity;
+    const box = new THREE.Box3(),
+      part = new THREE.Box3();
+    for (const p of ps) {
+      const root = this.planetViews?.[p.index]?.inst?.root;
+      box.makeEmpty();
+      if (root) {
+        root.updateWorldMatrix(true, true);
+        root.traverseVisible(o => {
+          if (!o.isMesh || !o.geometry) return;
+          if (!o.geometry.boundingBox) o.geometry.computeBoundingBox();
+          box.union(part.copy(o.geometry.boundingBox).applyMatrix4(o.matrixWorld));
+        });
+      }
+      if (box.isEmpty()) box.min.set(p.pos[0], p.pos[1], 0), box.max.set(p.pos[0], p.pos[1], 0);
+      x0 = Math.min(x0, box.min.x);
+      x1 = Math.max(x1, box.max.x);
+      y0 = Math.min(y0, box.min.y);
+      y1 = Math.max(y1, box.max.y);
+    }
+    const mx = ((x1 - x0) / 2) * 0.15,
+      my = ((y1 - y0) / 2) * 0.15;
+    return { x0: x0 - mx, x1: x1 + mx, y0: y0 - my, y1: y1 + my };
+  }
+
+  routeLook(r) {
+    const g = this.galaxy,
+      a = connectionOwner(g, g.planets[r.a]),
+      b = connectionOwner(g, g.planets[r.b]),
+      f = a && db.faction(a);
+    const line = this.data.lines.get(String(r.type.str('Visible_Line_Name') || 'Default').toUpperCase()) || this.data.lines.get('DEFAULT');
+    const allied = (owner, viewer) =>
+      owner?.toUpperCase() === viewer?.toUpperCase() ||
+      db
+        .faction(owner)
+        ?.list('Allies')
+        .some(n => n.toUpperCase() === viewer?.toUpperCase());
+    const simplified = this.simplifiedFactionColors ?? this.setup.simplifiedFactionColors ?? false;
+    let style = routeStyle(a, b, f, db.constants, this.me, simplified, allied);
+    if (!line?.sub('Settings_For_Faction').some(n => n.attrs.Name?.toUpperCase() === style.toUpperCase()))
+      style = routeStyle(a, b, f, db.constants, this.me, true, allied);
+    return routeSettings(line, style);
+  }
+
+  buildRoutes() {
+    const g = this.galaxy,
+      blendOf = L =>
+        /ADDITIVE$/.test(L.mode)
+          ? THREE.AdditiveBlending
+          : /MODULATE$/.test(L.mode)
+            ? THREE.MultiplyBlending
+            : L.mode === 'OPAQUE'
+              ? THREE.NoBlending
+              : THREE.NormalBlending;
+    this.routes = [];
+    for (const r of g.routes) {
+      const look = this.routeLook(r),
+        A = g.planets[r.a].pos,
+        B = g.planets[r.b].pos;
+      this.routes.push({ r, look, A, B, axes: routeAxes(A, B), ticks: 0, clock: 0, lastZoom: -1, owners: null, ownerChanged: false });
+    }
+    this.routeBatches = new RouteBatches(this.scene, name => loadTexture(name, { repeat: false }), blendOf);
+    this.routeBatches.build(this.routes);
+  }
+
+  updateRoutes(real, zoom) {
+    const simplified = this.simplifiedFactionColors ?? this.setup.simplifiedFactionColors ?? false,
+      B = this.routeBatches,
+      g = this.galaxy;
+    let rebuild = false;
+    for (const rt of this.routes) {
+      const a = g.planets[rt.r.a],
+        b = g.planets[rt.r.b],
+        owners = `${connectionOwner(g, a)}|${connectionOwner(g, b)}|${simplified}`;
+      if (owners === rt.owners) continue;
+      const was = B.key(rt.look);
+      rt.owners = owners;
+      rt.look = this.routeLook(rt.r);
+      rt.ownerChanged = true;
+      if (B.key(rt.look) !== was) rebuild = true;
+    }
+    if (rebuild) B.build(this.routes);
+    for (const rt of this.routes) {
+      const a = g.planets[rt.r.a],
+        b = g.planets[rt.r.b];
+      const visible = !!(intelligence(g, a)?.discovered && intelligence(g, b)?.discovered);
+      const changed = rt.ownerChanged || zoom !== rt.lastZoom;
+      rt.ownerChanged = false;
+      const L = rt.look,
+        map = rt.quad.group.mesh.material.uniforms.map.value;
+      const width = L.width > 0 ? L.width : map.image?.height || 1;
+      const r = L.out[0] + (L.in[0] - L.out[0]) * zoom,
+        gr = L.out[1] + (L.in[1] - L.out[1]) * zoom,
+        bl = L.out[2] + (L.in[2] - L.out[2]) * zoom,
+        opacity = L.out[3] + (L.in[3] - L.out[3]) * zoom;
+      B.setQuad(rt, visible ? width : 0, r, gr, bl, opacity);
+      const sparks = visible && !L.neutral && zoom < 1;
+      rt.lastZoom = zoom;
+      if (changed) {
+        rt.ticks = 0;
+        rt.clock = 0;
+      }
+      if (!sparks) {
+        B.setSparkColor(rt, 0, 0, 0, 0);
+        continue;
+      }
+      B.setSparkColor(
+        rt,
+        Math.floor(r * 0.7 * 255) / 255,
+        Math.floor(gr * 0.7 * 255) / 255,
+        Math.floor(bl * 0.7 * 255) / 255,
+        Math.floor(opacity * 0.7 * 255) / 255
+      );
+      if (!this.paused) {
+        rt.clock += real * this.rate * LOGIC_FPS;
+        const n = Math.floor(rt.clock);
+        rt.clock -= n;
+        rt.ticks = (rt.ticks + n) % 50;
+      }
+      B.moveSparks(rt, rt.ticks);
+    }
+    B.flush();
+  }
+
+  async buildNames() {
+    const cv = (this.names = document.createElement('canvas'));
+    cv.style.cssText = 'position:fixed;left:0;top:0;pointer-events:none;z-index:2';
+    document.body.appendChild(cv);
+    const assets = await loadHudAssets(),
+      comps = assets?.comps;
+    const pair = (c, key, fallback) => {
+      const v = c
+        ?.val(key)
+        .split(/[\s,]+/)
+        .map(parseFloat);
+      return v?.length >= 2 && v.every(Number.isFinite) ? v : fallback;
+    };
+    const component = name => {
+      const c = comps?.get(name),
+        textures = c?.val('Blank_Texture_Name').trim().split(/\s+/).filter(Boolean) || [];
+      return {
+        textures,
+        over: c?.val('Mouse_Over_Texture_Name').trim().split(/\s+/).filter(Boolean)[0] || '',
+        offset: pair(c, 'Offset', [3, 5]),
+        size: pair(c, 'Size', [0.75, 0]),
+        scale: c?.num('Scale', 1) ?? 1
+      };
+    };
+    const fleet = comps?.get('G_PLANET_FLEET'),
+      name = comps?.get('G_PLANET_NAME'),
+      ring = comps?.get('G_PLANET_RING');
+    this.nameStyle = {
+      font: name?.val('Font_Name') || 'EmpireAtWar-Bold',
+      fonts:
+        name
+          ?.val('Alternate_Font_Name')
+          .split(/[,\s]+/)
+          .filter(Boolean) || [],
+      pt: name?.num('Font_Point_Size', 7) ?? 7,
+      // only the x of the name's Offset moves it: the name stays level with the planet (a mod giving the name and the
+      // income the same Offset still shows the income below the name, as in the original game)
+      offset: [pair(name, 'Offset', [30, 0])[0], 0],
+      text: pair(name, 'Text_Offset', [0, 0]),
+      center: /^(false|no|0)$/i.test((name?.val('Left_Justified') || '').trim()),
+      scale: name?.num('Scale', 1) ?? 1,
+      outline: !/^(false|no|0)$/i.test(name?.val('Text_Outline') || '')
+    };
+    this.fleetComp = {
+      ...component('G_PLANET_FLEET'),
+      side: pair(fleet, 'Default_Offset', [36, 42]),
+      wide: pair(fleet, 'Default_Offset_Widescreen', null)
+    };
+    this.groundComp = component('G_PLANET_LAND_FORCES');
+    this.specialComp = {
+      ...component('G_SPECIAL_ABILITY'),
+      offset: pair(comps?.get('G_SPECIAL_ABILITY'), 'Offset', [-48, -20]),
+      text: pair(comps?.get('G_SPECIAL_ABILITY'), 'Text_Offset', [-18, 0]),
+      color: (comps?.get('G_SPECIAL_ABILITY')?.val('Text_Color') || '247 170 70 255').split(/[\s,]+/).map(Number)
+    };
+    this.graphComp = component('GRAPH_LEFT');
+    this.ringComp = {
+      texture: ring ? ring.val('Icon_Texture_Name').trim() : 'planet_ring.tga',
+      scale: ring?.num('Scale', 1) ?? 1,
+      alpha:
+        (ring
+          ?.val('Color')
+          .split(/[\s,]+/)
+          .map(Number)[3] ?? 255) / 255
+    };
+    const value = comps?.get('G_PLANET_VALUE');
+    this.valueStyle = {
+      font: value?.val('Font_Name') || 'EmpireAtWar-Medium',
+      pt: value?.num('Font_Point_Size', 6) ?? 6,
+      offset: pair(value, 'Offset', [30, -11]),
+      outline: !/^(false|no|0)$/i.test(value?.val('Text_Outline') || ''),
+      scale: value?.num('Scale', 1) ?? 1
+    };
+    this.statusStyles = [
+      // the weather icon keeps its own colours, the ability icon takes the owner's; their tooltips show the planet
+      // fields named here as header and text
+      ['G_WEATHER', 'Encyclopedia_Weather_Icon', [-20, -31], 'Encyclopedia_Weather_Name', 'Encyclopedia_Weather_Info', false],
+      ['G_PLANET_ABILITY', 'Planet_Ability_Icon', [0, -34], 'Describe_Advantage', 'Encyclopedia_Text', true]
+    ].map(([n, tag, fallback, title, body, ownerTint]) => ({
+      tag,
+      title,
+      body,
+      ownerTint,
+      offset: pair(comps?.get(n), 'Offset', fallback),
+      scale: comps?.get(n)?.num('Scale', 1) ?? 1
+    }));
+    const last = (c, key, fallback) => {
+      const v = c
+        ?.all(key)
+        .map(n => n.text.trim())
+        .filter(Boolean)
+        .pop()
+        ?.split(/[\s,]+/)
+        .map(parseFloat);
+      return v?.length >= 2 && v.every(Number.isFinite) ? v : fallback;
+    };
+    const icon = n => {
+      const c = comps?.get(n);
+      return {
+        textures: [
+          ...(c?.val('Icon_Texture_Name').trim().split(/\s+/).filter(Boolean) || []),
+          ...(c
+            ?.all('Icon_Alternate_Texture_Name')
+            .map(x => x.text)
+            .join(' ')
+            .trim()
+            .split(/\s+/)
+            .filter(Boolean) || [])
+        ],
+        scale: c?.num('Scale', 1) ?? 1
+      };
+    };
+    this.statusRow = {
+      start: last(comps?.get('G_CONFLICT'), 'Offset', [30, -16]),
+      value: last(value, 'Offset', [30, -11])[1],
+      ground: last(comps?.get('G_GROUND_ICON'), 'Default_Offset', [34, -26])[1],
+      hero: icon('G_HERO'),
+      build: icon('G_BUILD'),
+      smuggler: icon('G_SMUGGLER'),
+      smuggled: icon('G_SMUGGLED'),
+      hunter: icon('G_BOUNTY_HUNTER'),
+      corruption: icon('G_CORRUPTION_ICON')
+    };
+    this.pipStyles = ['G_SPACE_LEVEL_PIPS', 'G_GROUND_LEVEL_PIPS'].map(n => {
+      const c = comps?.get(n);
+      return {
+        textures: c?.val('Icon_Alternate_Texture_Name').trim().split(/\s+/).filter(Boolean) || [],
+        offset: pair(c, 'Default_Offset', [34, n.includes('SPACE') ? -13 : -26]),
+        scale: c?.num('Scale', 1) ?? 1
+      };
+    });
+    this.iconPrefix = db.faction(this.me)?.str('Alternate_Icon_Prefix') || '';
+    this.representativeIcons = new Map();
+    this.typePortraits = new WeakMap();
+    this.stackPictures = new Map();
+    this.labelRasterCache = new Map();
+    await this.warmNameFonts();
+  }
+
+  overlayScale() {
+    return Math.min(innerWidth / 1024, innerHeight / 768);
+  }
+
+  overlayPoint(pos, dx = 0, dy = 0, scale = this.overlayScale()) {
+    const v = _overlayAt.set(pos[0] ?? 0, pos[1] ?? 0, pos[2] ?? 0).project(this.camera);
+    if (v.z < -1 || v.z > 1 || Math.abs(v.x) > 1.3 || Math.abs(v.y) > 1.3) return null;
+    return { x: Math.trunc((v.x * 0.5 + 0.5) * innerWidth) + dx * scale, y: Math.trunc((-v.y * 0.5 + 0.5) * innerHeight) - dy * scale };
+  }
+
+  representative(units, owner = null) {
+    const iconCache = (this.representativeIcons ||= new Map());
+    const icon = t => {
+      if (iconCache.has(t)) return iconCache.get(t);
+      const name = t?.str('Icon_Name');
+      const prefixed = name ? this.iconPrefix + name : '';
+      const found = !name ? '' : iconCanvasRect(prefixed) ? prefixed : iconCanvasRect(name) ? name : '';
+      if (!name || found) iconCache.set(t, found);
+      return found;
+    };
+    const health = (t, who) => t.num('Tactical_Health', 0) * (this.ai?.controllers?.get(String(who || '').toUpperCase())?.adjustment?.health ?? 1);
+    const heroCache = (this.namedHeroOfType ||= new Map());
+    const findNamedHero = (t, depth) => {
+      if (!t || depth > 4) return null;
+      if (t.bool('Is_Named_Hero')) return t;
+      for (const n of [...t.list('Company_Units'), ...t.list('Squadron_Units')]) {
+        const h = findNamedHero(db.type(n), depth + 1);
+        if (h) return h;
+      }
+      return null;
+    };
+    const namedHero = t => {
+      if (!t) return null;
+      if (!heroCache.has(t)) heroCache.set(t, findNamedHero(t, 0));
+      return heroCache.get(t);
+    };
+    let best = null,
+      bestScore = -Infinity,
+      hero = null;
+    for (const u of units) {
+      if (u.dead || !u.type) continue;
+      const own = u.type,
+        who = u.owner ?? owner;
+      let present = u.carries || own,
+        isHero = false;
+      const named = namedHero(own) || (u.carries && namedHero(u.carries));
+      if (named) {
+        present = named;
+        isHero = true;
+      } else if (own.bool('Is_Generic_Hero') && own.str('Icon_Name')) {
+        present = own;
+        isHero = true;
+      }
+      if (isHero) {
+        if ((!hero || present.num('Ranking_In_Category') < hero.num('Ranking_In_Category'))) hero = present;
+        const s = health(present, who);
+        if (s >= bestScore) {
+          best = present;
+          bestScore = s;
+        }
+      } else if (u.carries) {
+        const s = health(u.carries, who);
+        if (s > bestScore) {
+          best = u.carries;
+          bestScore = s;
+        }
+      } else {
+        const s = health(own, who);
+        if (s > bestScore) {
+          best = own;
+          bestScore = s;
+        }
+      }
+    }
+    const pick = this.filters & 8 ? hero || best : best || hero;
+    return pick ? icon(pick) : '';
+  }
+
+  relativeColors() {
+    return !!(
+      (this.simplifiedFactionColors ?? this.setup.simplifiedFactionColors ?? false) ||
+      this.galaxy?.players?.find(p => p.faction === this.me)?.tutorial
+    );
+  }
+
+  // the owner colour a planet's name and income are written in, on the map and in the command bar
+  planetLabelColors(p) {
+    const owner = displayOwner(this.galaxy, p),
+      faction = db.faction(owner),
+      relative = this.relativeColors(),
+      ring = relative && faction ? this.factionColor(owner) : rgb(faction?.str('Color')),
+      ink = !relative && faction?.str('Display_Font_Color') ? rgb(faction.str('Display_Font_Color')) : ring;
+    return { ring, ink };
+  }
+
+  factionColor(owner) {
+    const f = db.faction(owner);
+    if (this.relativeColors() && f) {
+      if (String(owner).toUpperCase() === String(this.me).toUpperCase()) return rgb(db.constants.str('Player_Color'));
+      if (f.bool('Is_Playable') && !f.bool('Is_Neutral')) return rgb(db.constants.str('Enemy_Color'));
+    }
+    return rgb(f?.str('Color'));
+  }
+
+  stackPicture(units, owner, comp, empty = false, count = units.length, iconName = null, overlay = null) {
+    const index = Math.min(comp.textures.length - 1, Math.ceil(count / Math.max(1, db.constants.num('Ships_Per_Stack', 5))));
+    const name = comp.textures[Math.max(0, index)],
+      icon = iconName ?? this.representative(units, owner);
+    const col = empty && comp === this.fleetComp ? [25 / 255, 85 / 255, 151 / 255] : this.factionColor(owner);
+    const key = [name, index, icon, col, comp.size[0], comp.offset[0], comp.scale, overlay].join('|');
+    if (this.stackPictures.has(key)) return this.stackPictures.get(key);
+    const bg = this.tinted(name, col),
+      portrait = icon && this.tinted(icon, [1, 1, 1]);
+    if (!bg) return null;
+    const own = comp.size[0] / (comp.scale || 1),
+      shift = comp.offset[0] / (comp.scale || 1);
+    const w = portrait ? portrait.width * own : 0,
+      h = portrait ? portrait.height * own : 0;
+    const dy = (bg.height - h) / 2 - index * shift;
+    const halfW = Math.ceil(Math.max(bg.width / 2, w / 2)),
+      halfH = Math.ceil(Math.max(bg.height / 2, h / 2 + Math.abs(dy)));
+    const cv = document.createElement('canvas');
+    cv.width = halfW * 2;
+    cv.height = halfH * 2;
+    const ctx = cv.getContext('2d');
+    ctx.drawImage(bg, halfW - bg.width / 2, halfH - bg.height / 2);
+    if (portrait) ctx.drawImage(portrait, halfW - w / 2, halfH - h / 2 + dy, w, h);
+    const badge = overlay && this.tinted(overlay, [1, 1, 1]);
+    if (badge) {
+      const bw = badge.width * own,
+        bh = badge.height * own;
+      ctx.drawImage(badge, halfW - bw / 2, halfH - bh / 2 + (bg.height - bh) / 2 - index * shift, bw, bh);
+    }
+    this.stackPictures.set(key, cv);
+    return cv;
+  }
+
+  sweepEmptyFleets() {
+    const g = this.galaxy;
+    if (!g.fleets.some(f => !f.leg && f.planet >= 0 && !f.units.length)) return;
+    g.fleets = g.fleets.filter(f => {
+      if (f.leg || f.planet < 0 || f.units.length) return true;
+      const v = this.fleetViews.get(f);
+      if (v) {
+        this.scene.remove(v.inst.root);
+        this.fleetViews.delete(f);
+      }
+      return false;
+    });
+  }
+  mergeFleets() {
+    const g = this.galaxy,
+      keep = [],
+      first = new Map();
+    for (const f of g.fleets) {
+      const id = f.planet >= 0 && !f.leg ? f.planet + '|' + f.owner + '|' + (f.slot ?? 0) : null,
+        into = id !== null && first.get(id);
+      if (into) {
+        into.units.push(...f.units);
+        const v = this.fleetViews.get(f);
+        if (v) {
+          this.scene.remove(v.inst.root);
+          this.fleetViews.delete(f);
+        }
+      } else {
+        keep.push(f);
+        if (id !== null) first.set(id, f);
+      }
+    }
+    g.fleets = keep;
+  }
+
+  warnApproaching() {
+    const seen = (this.legsSeen ||= new WeakMap()),
+      first = !this.legsPrimed;
+    this.legsPrimed = true;
+    for (const f of this.galaxy.fleets) {
+      if (!f.leg || seen.get(f) === f.leg) continue;
+      seen.set(f, f.leg);
+      const p = this.galaxy.planets[f.leg.b];
+      if (first || !p || p.owner !== this.me || relation(f.owner, this.me) !== 1 || hidden(f)) continue;
+      if (!this.galaxy.fleets.some(x => x.planet === p.index && !x.leg && x.owner === this.me && x.units.length)) continue;
+      const now = performance.now();
+      if (now - (this.approachWarnedAt ?? -Infinity) < 5000) continue;
+      this.approachWarnedAt = now;
+      const name = db.t(p.type.str('Text_ID')) || p.name;
+      this.galacticLog?.message(String(db.t('TEXT_ENEMY_FLEET_APPROACHING_LOCATION')).replace('##0', name), {
+        urgent: true,
+        color: [0, 193, 91],
+        planet: p.index,
+        kind: 'approach'
+      });
+      this.audio?.play(db.faction(this.me)?.str('SFXEvent_Enemy_Fleet_Approaching_Planet'));
+    }
+  }
+
+  planetChangedHands(planet, old, now, bonus) {
+    const mine = now === this.me,
+      name = f => db.t(db.faction(f)?.str('Text_ID')) || f || '';
+    const text = String(db.t(mine && bonus ? 'TEXT_PLANET_CHANGED_HANDS_BONUS' : 'TEXT_PLANET_CHANGED_HANDS'));
+    const args = [db.t(planet.type.str('Text_ID')) || planet.name, name(old), name(now), bonus];
+    this.galacticLog?.message(
+      text.replace(/%l?[sd]/g, () => String(args.shift() ?? '')),
+      { urgent: false, color: [255, 24, 39], planet: planet.index, kind: 'capture' }
+    );
+    if (mine && bonus) this.audio?.playAudioEvent('SFXEvent_Planet_Capture_Bonus_Reward');
+    const faction = db.faction(this.me);
+    if (mine) this.audio?.play(faction?.str('SFXEvent_Planet_Gained_Control'));
+    else if (old === this.me && now && db.faction(now)?.bool('Is_Playable')) this.audio?.play(faction?.str('SFXEvent_Planet_Lost_Control'));
+  }
+
+  popCapWarning() {
+    const now = performance.now();
+    if (now - (this.popCheckedAt || 0) < 250) return;
+    this.popCheckedAt = now;
+    const used = populationUsed(this.galaxy, this.me),
+      was = this.popUsed || 0;
+    if (was > 0 && was < used && populationCap(this.galaxy, this.me) <= used)
+      this.audio?.play(db.faction(this.me)?.str('SFXEvent_Strategic_Pop_Cap_Reached'));
+    this.popUsed = used;
+  }
+
+  notify(text, faction) {
+    if (text) this.galacticLog?.message(String(text), { urgent: true, color: this.factionColor(faction).map(c => Math.round(c * 255)) });
+  }
+
+  showPauseShell(on) {
+    const ui = this.scriptUI;
+    if (!ui) return;
+    this.pauseShellOpen = !!on;
+    ui.visibility('PAUSE_SHELL', !!on);
+    if (!on) return;
+    ui.text('attack_button', 'TEXT_BUTTON_RESUME_GAME');
+    ui.visibility('attack_button', true);
+    ui.ready().then(() => {
+      const shell = ui.shells.get('PAUSE_SHELL');
+      if (!this.pauseShellOpen || !shell) return;
+      ui.place('PAUSE_SHELL', [0, Math.max(768, (1024 * innerHeight) / innerWidth) / 2]);
+      ui.play('PAUSE_SHELL');
+      const bone = shell.origins.get('TEXT_ATTACK'),
+        comp = ui.comps.get('TEXT_ATTACK');
+      if (!bone || !shell.root) return;
+      let el = this.pauseLabel;
+      if (!el || el.parentNode !== shell.root) {
+        el = this.pauseLabel = document.createElement('div');
+        el.dataset.control = 'TEXT_ATTACK';
+        el.className = 'ht';
+        el.style.position = 'absolute';
+        shell.root.appendChild(el);
+        const index = shell.model?.bones.findIndex(b => b.name.toUpperCase() === 'TEXT_ATTACK');
+        if (index >= 0) el.dataset.bone = index;
+      }
+      const off = (comp?.val('Text_Offset') || '').split(/[\s,]+/).map(Number);
+      el.style.left = bone.x + (off[0] || 0) + 'px';
+      el.style.top = -bone.y - (off[1] || 0) + 'px';
+      setComponentText(el, comp, db.t('TEXT_GAME_PAUSED'), { scale: this.overlayScale() });
+      snapNativeText(shell.root);
+    });
+  }
+
+  galacticBattleChanged() {
+    this.mergeFleets();
+    const live = new Set(this.galaxy.fleets);
+    for (const [f, v] of this.fleetViews)
+      if (!live.has(f)) {
+        this.scene.remove(v.inst.root);
+        this.fleetViews.delete(f);
+      }
+    for (const f of this.galaxy.fleets) if (!this.fleetViews.has(f)) this.fleetView(f);
+    this.hudTimer = 0;
+  }
+
+  async fleetView(f) {
+    if (this.fleetViews.has(f) || this.fleetLoading.has(f)) return;
+    this.fleetLoading.add(f);
+    try {
+      const box = db.type('Galactic_Fleet');
+      const override = f.units.map(u => u.type.str('Galactic_Fleet_Override_Model_Name')).find(Boolean);
+      const file = override || (box && box.str('Galactic_Model_Name')) || 'w_planet_fleet.alo';
+      const fac = db.faction(f.owner),
+        col = fac ? this.factionColor(f.owner) : [1, 1, 1];
+      const inst = await loadModel(file, { teamColor: new THREE.Color(...col) }).catch(() => null);
+      if (!inst || !this.galaxy.fleets.includes(f)) return;
+      inst.root.scale.setScalar(box ? box.num('Scale_Factor', 1) : 1);
+      this.scene.add(inst.root);
+      this.fleetViews.set(f, { inst, ahead: override ? -1 : 1 });
+      this.placeFleet(f);
+    } finally {
+      this.fleetLoading.delete(f);
+    }
+  }
+
+  placeFleet(f) {
+    const v = this.fleetViews.get(f);
+    if (!v) return;
+    const r = v.inst.root;
+    r.visible = visibleTransit(this.galaxy, f, this.me);
+    if (f.leg) {
+      const d = f.leg.dir;
+      r.position.set(...f.pos);
+      r.rotation.set(v.ahead * Math.atan2(d[2], Math.hypot(d[0], d[1])), 0, Math.atan2(d[1], d[0]) - (v.ahead * Math.PI) / 2, 'ZYX');
+      v.orbit = undefined;
+    } else if (f.planet >= 0 && v.orbit !== f.planet) {
+      const p = this.galaxy.planets[f.planet].pos;
+      r.position.set(p[0] + 18, p[1] + 10, p[2]);
+      r.rotation.set(0, 0, 90 * DEG, 'ZYX');
+      v.orbit = f.planet;
+    }
+  }
+
+  tinted(name, col) {
+    const key = name + '|' + col.join(',');
+    const tints = this.tints || (this.tints = new Map());
+    if (tints.has(key)) return tints.get(key);
+    const r = iconCanvasRect(name),
+      atlas = iconAtlas();
+    let cv = null;
+    if (r && atlas) {
+      cv = document.createElement('canvas');
+      cv.width = r.w;
+      cv.height = r.h;
+      const x = cv.getContext('2d');
+      x.drawImage(atlas, r.x, r.y, r.w, r.h, 0, 0, r.w, r.h);
+      x.globalCompositeOperation = 'multiply';
+      x.fillStyle = `rgb(${col.map(v => Math.round(v * 255)).join(',')})`;
+      x.fillRect(0, 0, r.w, r.h);
+      x.globalCompositeOperation = 'destination-in';
+      x.drawImage(atlas, r.x, r.y, r.w, r.h, 0, 0, r.w, r.h);
+    }
+    tints.set(key, cv);
+    return cv;
+  }
+
+  stackSpots(ui = this.overlayScale()) {
+    const out = [],
+      g = this.galaxy,
+      side = (innerWidth / innerHeight >= 1.75 && this.fleetComp.wide) || this.fleetComp.side;
+    const { spots: placed } = orbitPanes(g, this.me);
+    for (const spot of placed) {
+      const slot = spot.displaySlot;
+      const point = this.overlayPoint(
+        g.planets[spot.p].pos,
+        slot === 0 ? -side[0] : slot === 2 ? side[0] : 0,
+        slot === 1 ? this.fleetComp.offset[1] : side[1],
+        ui
+      );
+      if (point) out.push({ ...spot, ...point });
+    }
+    const occupiedByPlanet = new Map();
+    if (this.dragReach && this.dragFleet && this.dragGround === undefined && !this.dragFleet.leg && baseSpeed(this.dragFleet) > 0)
+      this.dragReach = humanReach(this.galaxy, this.dragFleet);
+    if (this.dragReach)
+      for (const s of out) {
+        let slots = occupiedByPlanet.get(s.p);
+        if (!slots) occupiedByPlanet.set(s.p, (slots = new Set()));
+        slots.add(s.displaySlot);
+      }
+    if (this.dragReach)
+      for (const p of g.planets) {
+        if (p.background || !this.dragReach.has(p.index) || !intelligence(g, p)?.discovered) continue;
+        const occupied = occupiedByPlanet.get(p.index) || new Set();
+        for (let slot = 0; slot < 3; slot++)
+          if (!occupied.has(slot)) {
+            const point = this.overlayPoint(
+              p.pos,
+              slot === 0 ? -side[0] : slot === 2 ? side[0] : 0,
+              slot === 1 ? this.fleetComp.offset[1] : side[1],
+              ui
+            );
+            if (point) out.push({ f: null, p: p.index, slot, displaySlot: slot, ...point });
+          }
+      }
+    return out;
+  }
+
+  surfaceSpots(ui = this.overlayScale()) {
+    const out = [];
+    for (const p of this.galaxy.planets) {
+      const v = intelligence(this.galaxy, p);
+      if (p.background || p.destroyed || !v?.discovered || !p.type.bool('Planet_Surface_Accessible', true)) continue;
+      const units = v.groundCount ? p.garrison.filter(u => u.owner === p.owner) : [];
+      const target = this.dragFleet?.planet === p.index && canLand(this.galaxy, this.dragFleet, p.index);
+      if (!units.length && !target) continue;
+      const point = this.overlayPoint(p.pos, 0, this.groundComp.offset[1], ui);
+      if (point) out.push({ p: p.index, units, empty: !units.length, ...point });
+    }
+    return out;
+  }
+
+  pickStack(spots, x, y) {
+    const ui = this.overlayScale();
+    let best = null,
+      distance = Infinity;
+    for (const s of spots || []) {
+      const ground = !('f' in s),
+        comp = ground ? this.groundComp : this.fleetComp,
+        rect = iconCanvasRect(comp.textures[0]);
+      const hw = ((rect?.w ?? 36) / 2) * comp.scale * ui,
+        hh = ((rect?.h ?? 45) / 2) * comp.scale * ui;
+      const dx = s.x - x,
+        dy = s.y - y,
+        d = s.p * 8 + (ground ? 4 : (s.displaySlot ?? s.slot ?? 0));
+      if (Math.abs(dx) <= hw && Math.abs(dy) <= hh && d < distance) {
+        best = s;
+        distance = d;
+      }
+    }
+    return best;
+  }
+
+  pickFleet(sx, sy) {
+    return this.pickStack(this.lastSpots, sx, sy)?.f || null;
+  }
+
+  bindInput() {
+    const el = this.renderer.domElement;
+    // the canvas outlives the galaxy (three keeps the renderer that drew shared textures): its handlers go with the galaxy
+    const elListen = (ev, fn, opts) => el.addEventListener(ev, fn, { ...(typeof opts === 'boolean' ? { capture: opts } : opts), signal: this.life.signal });
+    const addEventListener = (ev, fn, opts) => this.listen(ev, fn, opts);
+    const unlock = () => {
+      this.audio?.unlock();
+      removeEventListener('pointerdown', unlock, true);
+      removeEventListener('keydown', unlock, true);
+    };
+    addEventListener('pointerdown', unlock, true);
+    addEventListener('keydown', unlock, true);
+    addEventListener('keydown', e => {
+      if (this.over || this.modeSuspended || this.locationUI?.typing) return;
+      if (e.code === 'F2') {
+        e.preventDefault();
+        this.toggleBenchmark();
+        return;
+      }
+      if (this.planetInfo.open) {
+        if (e.code === 'Escape') this.planetInfo.close();
+        e.preventDefault();
+        return;
+      }
+      if (this.neutralizePopup?.opened) {
+        if (e.code === 'Escape') this.neutralizePopup.close();
+        e.preventDefault();
+        return;
+      }
+      if (this.storyDialog?.opened) {
+        if (e.code === 'Escape') this.storyDialog.close();
+        e.preventDefault();
+        return;
+      }
+      if (this.galacticLog?.opened) {
+        if (e.code === 'Escape') this.galacticLog.close();
+        e.preventDefault();
+        return;
+      }
+      if (this.menus?.open) {
+        if (e.code === 'Escape') this.menus.pop();
+        e.preventDefault();
+        return;
+      }
+      if (e.code === 'Escape') {
+        this.keys.clear();
+        this.mouse.in = false;
+        this.toggleMenu();
+        e.preventDefault();
+        return;
+      }
+      if (this.net && pressed(e, 'INITIATE_CHAT')) {
+        e.preventDefault();
+        this.openChat();
+        return;
+      }
+      if (this.controlsLocked || this.scriptUI?.modal) {
+        e.preventDefault();
+        return;
+      }
+      this.keys.add(e.code);
+      if (pressed(e, 'DROID_ADVISOR')) {
+        e.preventDefault();
+        this.galacticLog?.toggle();
+      }
+      if (pressed(e, 'MISSION_HOLOCRON')) {
+        e.preventDefault();
+        this.storyButtonFlash?.(false);
+        if (this.storyDialog?.opened) this.storyDialog.close();
+        else this.storyDialog?.showSummary();
+      }
+      if (pressed(e, 'TACTICAL_OVERVIEW')) this.zoomOut();
+      if (pressed(e, 'CAMERA_HOME')) {
+        e.preventDefault();
+        this.cameraHome();
+      }
+      const step = pressed(e, 'NEXT_PLANET') ? 1 : pressed(e, 'PREV_PLANET') ? -1 : 0;
+      if (step) {
+        e.preventDefault();
+        this.cycleOwnPlanet(step);
+      }
+      if (pressed(e, 'PAUSE') && !this.net && !e.repeat) {
+        e.preventDefault();
+        this.setUserPaused(!this.userPaused);
+        this.ui?.refresh?.();
+      }
+    });
+    addEventListener('keyup', e => this.keys.delete(e.code));
+    addEventListener('blur', () => this.keys.clear());
+    this.mouse = { x: innerWidth / 2, y: innerHeight / 2, in: false };
+    elListen('pointermove', e => {
+      this.mouse.x = e.clientX;
+      this.mouse.y = e.clientY;
+      this.mouse.in = true;
+      if (this.stackDown && !this.stackMoved && Math.hypot(e.clientX - this.stackDown.x, e.clientY - this.stackDown.y) > 12) {
+        this.stackMoved = true;
+        this.story?.generic(this.dragFleet ? 'start_fleet_drag' : this.dragGround !== undefined ? 'start_land_drag' : '');
+        if (this.dragFleet) this.mergeDraggedStack();
+      }
+      if (!this.dragFleet && this.dragGround === undefined) this.tips?.moved();
+      const o = this.orbitDrag;
+      if (o && e.buttons & o.bit) {
+        if (!o.on && !this.dragFleet && this.dragGround === undefined && Math.hypot(e.clientX - o.x0, e.clientY - o.y0) > 5) {
+          o.on = true;
+          this.drag = null;
+        }
+        if (o.on) this.orbitBy(e.clientX - o.x, e.clientY - o.y);
+        o.x = e.clientX;
+        o.y = e.clientY;
+      }
+      if (this.drag && this.panFree()) {
+        this.dragPan(e.clientX - this.drag.x, e.clientY - this.drag.y);
+        this.drag.x = e.clientX;
+        this.drag.y = e.clientY;
+      }
+    });
+    elListen('pointerleave', () => {
+      this.mouse.in = false;
+    });
+    elListen('pointercancel', () => {
+      this.drag = this.dragFleet = this.orbitDrag = null;
+      this.dragGround = undefined;
+      this.dragReach = null;
+      this.stackDown = null;
+    });
+    elListen('contextmenu', e => e.preventDefault());
+    // no middle button autoscroll over the galaxy, the middle button drags the camera
+    elListen('mousedown', e => e.button === 1 && e.preventDefault());
+    elListen('pointerdown', e => {
+      if (this.battle || this.controlsLocked || this.scriptUI?.modal) return;
+      // The camera turn / tilt drag (Ctrl + middle by default) only takes over once the mouse moves,
+      // so a click on its button still does what that button does.
+      const orbit = mouseBind(e, 'CAMERA_ORBIT');
+      this.orbitDrag = orbit ? { x0: e.clientX, y0: e.clientY, x: e.clientX, y: e.clientY, bit: orbit, button: e.button, on: false } : null;
+      if (orbit) {
+        el.setPointerCapture(e.pointerId);
+        if (e.button === 1) e.preventDefault();
+      }
+      // a plain middle drag pans the map, as the right one does
+      if (e.button === 1) {
+        // A double tap of the middle button puts the camera back to its starting angle, as in the original game.
+        if ((this.midTwice ||= new DoubleClick()).hit(e.clientX, e.clientY)) {
+          this.orbitDrag = this.drag = null;
+          this.view.yaw = 0;
+          this.view.pitch = undefined;
+          return;
+        }
+        if (!orbit) {
+          this.drag = { x: e.clientX, y: e.clientY };
+          el.setPointerCapture(e.pointerId);
+        }
+        return;
+      }
+      if (e.button === 2) {
+        this.drag = { x: e.clientX, y: e.clientY };
+        el.setPointerCapture(e.pointerId);
+        return;
+      }
+      if (e.button !== 0 || this.busy) return;
+      const ground = this.pickStack(this.lastSurfaceSpots, e.clientX, e.clientY);
+      if (ground && !routeAllied(this.galaxy.planets[ground.p].owner, this.me)) this.audio?.play('GUI_Bad_Sound');
+      else if (ground) {
+        this.dragGround = ground.p;
+        this.dragReach = reachableFleetPlanets(this.galaxy, ground.p);
+        this.stackDown = { x: e.clientX, y: e.clientY };
+        this.stackMoved = false;
+        el.setPointerCapture(e.pointerId);
+        return;
+      }
+      const spot = this.pickStack(this.lastSpots, e.clientX, e.clientY);
+      const f = spot?.fleets ? spot.fleets.find(x => x.owner === this.me && !x.leg && x.units.length) || spot.f : spot?.f || null;
+      if (f && f.owner === this.me && !f.leg && !this.inputBlocked('TUTORIAL_DRAG_FLEET')) {
+        this.dragFleet = f;
+        this.dragReach = baseSpeed(f) > 0 ? humanReach(this.galaxy, f) : null;
+        this.stackDown = { x: e.clientX, y: e.clientY };
+        this.stackMoved = false;
+        el.setPointerCapture(e.pointerId);
+        return;
+      }
+      if (!this.planetSelectionLocked && !this.inputBlocked('TUTORIAL_CLICK_PLANET')) this.select(this.pick(e.clientX, e.clientY));
+    });
+    elListen('pointerup', e => {
+      if (e.button === 2 || e.button === 1) this.drag = null;
+      if (this.orbitDrag && e.button === this.orbitDrag.button) {
+        const was = this.orbitDrag.on;
+        this.orbitDrag = null;
+        if (was) {
+          this.stackDown = null;
+          return;
+        }
+      }
+      if (e.button === 0 && !this.dragFleet && this.dragGround === undefined && !this.controlsLocked) {
+        const icon = this.pickCorruptionIcon(e.clientX, e.clientY),
+          planet = icon && this.galaxy.planets[icon.p];
+        if (planet && icon.type === -1) {
+          this.stackDown = null;
+          this.openCorruptionDialog({ actor: null, planet, choices: choicesOf(planet.type), info: true });
+          return;
+        }
+      }
+      if (e.button === 0 && this.dragGround !== undefined) {
+        const p = this.dragGround,
+          target = !this.radar?.contains(e.clientX, e.clientY) && this.pickStack(this.lastSpots, e.clientX, e.clientY);
+        this.dragGround = undefined;
+        this.dragReach = null;
+        const click = !!this.stackDown && !this.stackMoved && Math.hypot(e.clientX - this.stackDown.x, e.clientY - this.stackDown.y) <= 12;
+        this.stackDown = null;
+        const surfaceTo = !target && !this.radar?.contains(e.clientX, e.clientY) && this.pickStack(this.lastSurfaceSpots, e.clientX, e.clientY);
+        const combine = this.fleetCombine !== false;
+        if (click && !this.inputBlocked('TUTORIAL_CLICK_PLANET')) this.select(p);
+        else if (surfaceTo && surfaceTo.p !== p) {
+          if (this.net) this.order({ ...orders.embark(this.galaxy, p, { fresh: true, to: surfaceTo.p }), landOn: true });
+          else {
+            this.groundVoice(p);
+            const f = embarkGround(this.galaxy, p, this.me, { fresh: true });
+            if (f) {
+              this.fleetView(f);
+              if (this.moveFleet(f, surfaceTo.p)) f.landOn = surfaceTo.p;
+            }
+          }
+        } else if (target && target.p === p && !combine) this.audio?.play('GUI_Bad_Sound');
+        else if (this.net) {
+          if (target && (!target.f || target.f.owner === this.me))
+            this.order(
+              target.p === p
+                ? orders.embark(this.galaxy, p, { fleet: target.f, slot: target.slot })
+                : orders.embark(this.galaxy, p, { fresh: true, slot: target.slot, to: target.p })
+            );
+        } else if (target && (!target.f || target.f.owner === this.me)) {
+          this.groundVoice(p);
+          if (target.p === p) {
+            this.story?.generic('drag_land_to_space');
+            this.embark(p, { fleet: target.f, slot: target.slot });
+            this.story?.generic('land_to_space');
+          } else {
+            const f = embarkGround(this.galaxy, p, this.me, { fresh: true, slot: target.slot });
+            if (f) {
+              this.fleetView(f);
+              this.moveFleet(f, target.p, target.slot);
+            }
+          }
+        }
+        return;
+      }
+      if (e.button === 0 && this.dragFleet) {
+        const overRadar = this.radar?.contains(e.clientX, e.clientY);
+        const f = this.dragFleet,
+          to = overRadar ? this.radar.pick(e.clientX, e.clientY) : -1;
+        const orbit = !overRadar && this.pickStack(this.lastSpots, e.clientX, e.clientY);
+        const surface = this.pickStack(this.lastSurfaceSpots, e.clientX, e.clientY),
+          special = !overRadar && this.pickSpecial(e.clientX, e.clientY);
+        this.dragFleet = null;
+        this.dragReach = null;
+        const click = !!this.stackDown && !this.stackMoved && Math.hypot(e.clientX - this.stackDown.x, e.clientY - this.stackDown.y) <= 12;
+        this.stackDown = null;
+        const combine = this.fleetCombine !== false,
+          ownSurface = !overRadar && surface && f.planet === surface.p && routeAllied(this.galaxy.planets[surface.p].owner, f.owner),
+          sameOrbit = !overRadar && orbit && f.planet === orbit.p && !!orbit.f && orbit.f !== f;
+        if (click && !this.inputBlocked('TUTORIAL_CLICK_PLANET')) this.select(f.planet);
+        else if (!combine && !special && (ownSurface || sameOrbit)) this.audio?.play('GUI_Bad_Sound');
+        else if (this.net) {
+          const g = this.galaxy;
+          if (special)
+            this.order(
+              special.raid
+                ? f.planet === special.p
+                  ? orders.land(g, f, special.p, null, true)
+                  : orders.move(g, f, special.p, null, { raid: true })
+                : f.planet === special.p
+                  ? orders.slot(g, special.record, special.p)
+                  : orders.move(g, f, special.p, null, { ability: special.record })
+            );
+          else if (!overRadar && surface)
+            this.order(
+              f.planet === surface.p ? orders.land(g, f, surface.p) : orders.move(g, f, surface.p, null, { raid: isRaidForce(f) })
+            );
+          else if (orbit)
+            this.order(f.planet === orbit.p ? orders.transfer(g, f, orbit.slot, null, orbit.f) : orders.move(g, f, orbit.p, orbit.slot));
+          else if (to >= 0) this.order(orders.move(g, f, to));
+        } else if (special) {
+          if (special.raid) {
+            if (f.planet === special.p) this.land(f, special.p, { raid: true });
+            else if (this.moveFleet(f, special.p)) f.raid = special.p;
+          } else if (f.planet === special.p) {
+            if (activateSlot(this, special.record, this.galaxy.planets[special.p], f.owner)) {
+              this.galacticBattleChanged();
+              this.ui?.refresh();
+            }
+          } else if (this.moveFleet(f, special.p)) special.record.pendingAbility = special.p;
+        } else if (!overRadar && surface) {
+          if (f.planet === surface.p) this.land(f, surface.p);
+          else if (this.moveFleet(f, surface.p) && isRaidForce(f)) f.raid = surface.p;
+        } else if (orbit) {
+          if (f.planet === orbit.p) {
+            if (transferFleetUnits(this.galaxy, f, this.me, orbit.slot, null, orbit.f)) this.galacticBattleChanged();
+          } else this.moveFleet(f, orbit.p, orbit.slot);
+        } else if (to >= 0) this.moveFleet(f, to);
+      }
+    });
+    elListen('dblclick', e => {
+      if (this.controlsLocked || this.scriptUI?.modal) return;
+      const i = this.pick(e.clientX, e.clientY);
+      if (i >= 0) this.zoomIn(i);
+    });
+    elListen(
+      'wheel',
+      e => {
+        e.preventDefault();
+        if (this.controlsLocked || this.scriptUI?.modal || this.inputBlocked('TUTORIAL_ZOOM')) return;
+        if (this.dragFleet || this.drag) return;
+        const v = this.view,
+          out = v.zoom === 0 && v.dir === 0,
+          zoomed = v.zoom === 1 && v.dir === 0;
+        if (!out && !zoomed) {
+          if (e.deltaY < 0 && v.dir < 0 && v.planet >= 0) this.zoomIn(v.planet);
+          else if (e.deltaY > 0 && v.dir > 0) this.zoomOut();
+          return;
+        }
+        if (e.deltaY < 0) {
+          if (zoomed) this.openBaseLayout();
+          if (!out) return;
+          if (this.hover >= 0) this.select(this.hover);
+          if (this.selected >= 0) this.zoomIn(this.selected);
+          else if (this.zoomMap(-1)) this.anchorZoom(e.clientX, e.clientY);
+        } else if (zoomed) this.zoomOut();
+        else if (out && this.zoomMap(1)) this.anchorZoom(e.clientX, e.clientY);
+      },
+      { passive: false }
+    );
+  }
+
+  pick(sx, sy) {
+    const label = this.view.zoom === 0 && (this.nameHits || []).find(n => sx >= n.x && sx <= n.x + n.w && sy >= n.y && sy <= n.y + n.h);
+    if (label && this.galaxy.planets[label.i]?.selectable && !this.galaxy.planets[label.i].background) return label.i;
+    const ray = _pickRay;
+    ray.setFromCamera(_pickAt.set((sx / innerWidth) * 2 - 1, -(sy / innerHeight) * 2 + 1), this.camera);
+    let best = -1,
+      bestD = Infinity;
+    const c = _pickC,
+      hit = _pickHit;
+    this.galaxy.planets.forEach((p, i) => {
+      if (p.background || !p.selectable) return;
+      const r = p.type.num('Mouse_Collide_Override_Sphere_Radius', 0) || p.type.num('Scale_Factor', 1) * PLANET_RADIUS;
+      c.set(...p.pos);
+      if (ray.ray.intersectSphere(_pickBall.set(c, r), hit)) {
+        const d = hit.distanceTo(ray.ray.origin);
+        if (d < bestD) {
+          bestD = d;
+          best = i;
+        }
+      }
+    });
+    return best;
+  }
+
+  lightLoop() {
+    const m = this.movies;
+    if (!m || m.noLight) return;
+    const log = this.galacticLog,
+      enc = log?.encyclopedia,
+      tip = enc && !enc.root.hidden ? (this.tips?.popup && enc.shown === this.tips.key ? this.tips.alpha : 1) : 0,
+      help = log?.showing ? log.helpAlpha : 0,
+      want = tip > 0 || !!log?.showing,
+      mine = m.active && m.canvas.dataset.movie === 'Light_Loop';
+    if (want && !m.active && !m.starting) {
+      m.starting = true;
+      m.play('Light_Loop', true)
+        .then(ok => {
+          if (!ok) m.noLight = true;
+        })
+        .finally(() => (m.starting = false));
+    } else if (!want && mine) m.stop();
+    if (mine) m.canvas.style.opacity = String(Math.trunc(Math.max(tip, help) * 255) / 255);
+  }
+
+  leaderPlanet() {
+    if (this.leaderAt >= 0) return this.leaderAt;
+    const up = x => String(x || '').toUpperCase(),
+      leader = up(db.faction(this.me)?.str('Faction_Leader'));
+    if (!leader) return -1;
+    const is = r => r && [r.type, r.carries].some(t => t && (up(t.name) === leader || t.list('Company_Units').some(n => up(n) === leader)));
+    const g = this.galaxy;
+    for (const p of g.planets)
+      if (['garrison', 'groundStructures', 'orbitalStructures'].some(l => (p[l] || []).some(is))) return (this.leaderAt = p.index);
+    for (const f of g.fleets) if (f.planet >= 0 && f.units.some(is)) return (this.leaderAt = f.planet);
+    return -1;
+  }
+
+  // the search box and the location log: bring a planet into view and select it, as clicking it would. This is the
+  // local player's view only; in multiplayer the selection goes out the way a click on the planet does.
+  focusPlanet(i) {
+    const p = this.galaxy.planets[i],
+      v = this.view;
+    if (!p || p.background || this.over || this.battle || this.controlsLocked || this.scriptUI?.modal || this.storyMovie?.active) return false;
+    if (this.baseLayout?.open) return false;
+    if (v.zoom > 0 || v.dir > 0) {
+      this.zoomIn(i);
+      return true;
+    }
+    v.x = p.pos[0];
+    v.y = p.pos[1];
+    v.z = this.cam.plane;
+    this.select(i);
+    return true;
+  }
+
+  // next / previous own planet: the selection moves on through the planets the player holds, in galaxy order, and
+  // the view goes there; zoomed in on a planet it moves the zoom along
+  cycleOwnPlanet(step) {
+    const ps = this.galaxy.planets.filter(p => !p.background && p.owner === this.me);
+    if (!ps.length) return false;
+    const at = ps.findIndex(p => p.index === this.selected),
+      next = at < 0 ? (step > 0 ? 0 : ps.length - 1) : (at + step + ps.length) % ps.length;
+    return this.focusPlanet(ps[next].index);
+  }
+
+  cameraHome() {
+    if (this.view.zoom || this.view.planet >= 0) return;
+    const i = this.leaderPlanet(),
+      p = this.galaxy.planets[i];
+    if (!p) return;
+    this.view.x = p.pos[0];
+    this.view.y = p.pos[1];
+    this.view.z = this.cam.plane;
+    this.select(i);
+  }
+
+  inputBlocked(kind) {
+    return !!this.blockedEvents && (this.blockedEvents.has(kind) || this.blockedEvents.has('TUTORIAL_ALL'));
+  }
+  select(i) {
+    if (i >= 0 && this.galaxy.planets[i] && !this.scriptUI?.modal) {
+      if (this.net) this.order({ c: 'select', p: i });
+      else this.story?.signal('STORY_SELECT_PLANET', this.galaxy.planets[i].type.name);
+    }
+    this.selected = i;
+    this.ui?.refresh();
+    this.overview?.refresh();
+    const m = this.marker;
+    if (!m) return;
+    m.root.visible = i >= 0;
+    if (i >= 0) m.root.position.set(...this.galaxy.planets[i].pos);
+    this.tintMarker();
+  }
+
+  orientMarker() {
+    const m = this.marker,
+      p = this.galaxy.planets[this.selected];
+    if (!m || !p) return;
+    const f = (this.markerF ||= new THREE.Vector3()).copy(this.camera.position).sub(m.root.position).normalize();
+    const r = (this.markerR ||= new THREE.Vector3()).set(-f.y, f.x, 0);
+    if (r.lengthSq() < 1e-12) return;
+    r.normalize();
+    const u = (this.markerU ||= new THREE.Vector3()).crossVectors(f, r).normalize();
+    m.root.quaternion.setFromRotationMatrix((this.markerBasis ||= new THREE.Matrix4()).makeBasis(r, u, f));
+  }
+
+  tintMarker() {
+    const m = this.marker,
+      p = this.galaxy.planets[this.selected];
+    if (!m || !p) {
+      this.markerKey = null;
+      return;
+    }
+    const owner = intelligence(this.galaxy, p)?.discovered ? displayOwner(this.galaxy, p) : 'Neutral';
+    const col = this.factionColor(owner),
+      key = this.selected + '|' + col.join(',');
+    if (key === this.markerKey) return;
+    if (this.markerIdle && String(this.markerKey).split('|')[0] !== String(this.selected)) this.markerIdle.time = 0;
+    this.markerKey = key;
+    m.root.traverse(o => {
+      const u = o.isMesh && o.material.uniforms,
+        base = o.userData.baseColors;
+      if (u && base)
+        ['diffuse', 'emissive', 'specular'].forEach((k, n) => {
+          if (u[k] && base[n]) u[k].value.copy(base[n]).multiply(new THREE.Color(col[0], col[1], col[2]));
+        });
+    });
+  }
+
+  checkConflict(f, p) {
+    if (f.planet === p) this.battles.arrive(f, p);
+  }
+
+  fireArrival(fleet, p) {
+    for (const u of [...fleet.units]) {
+      if (u.pendingAbility !== p) continue;
+      delete u.pendingAbility;
+      if (this.busy || this.over || !this.isHuman(fleet.owner) || blocks(this.galaxy, p, fleet.owner)) continue;
+      if (this.asFaction(fleet.owner, () => activateSlot(this, u, this.galaxy.planets[p], fleet.owner))) {
+        this.galacticBattleChanged();
+        this.ui?.refresh();
+      }
+    }
+  }
+
+  pickCorruptionIcon(x, y) {
+    return (this.corruptionIcons || []).find(i => Math.abs(i.x - x) <= i.w / 2 && Math.abs(i.y - y) <= i.h / 2) || null;
+  }
+
+  corruptionTip() {
+    const encyclopedia = this.galacticLog?.encyclopedia;
+    if (!encyclopedia) return;
+    const tips = (this.tips ||= new TooltipGate(this, encyclopedia));
+    tips.update();
+    const hero = this.heroTip;
+    if (hero) {
+      tips.hover({ id: 'hero:' + hero.id, key: 'hero:' + hero.type.name, show: () => encyclopedia.showType(hero.type, false) });
+      return;
+    }
+    const build = this.buildTip,
+      b = build?.b;
+    if (b && b._type && b.style.display !== 'none') {
+      const type = b._type,
+        price = b._price;
+      tips.hover({
+        id: 'build:' + build.slot,
+        key: 'build:' + type.name + ':' + price,
+        show: () => {
+          encyclopedia.showType(type, false, price);
+          if (b._status) encyclopedia.linked(db.t(b._status), build.x, build.y);
+        }
+      });
+      if (tips.popup) encyclopedia.moveLinked(build.x, build.y);
+      return;
+    }
+    const view = this.overviewTip,
+      shown = view?.slot.record;
+    if (shown && !view.slot.el.hidden && this.overview && !this.overview.root.hidden) {
+      const type = shown.carries || shown.type;
+      tips.hover({ id: 'overview:' + view.slot.name, key: 'overview:' + type.name, show: () => encyclopedia.showType(type, false) });
+      return;
+    }
+    const idle = this.mouse.in !== false && !this.dragFleet && this.dragGround === undefined,
+      at = idle ? this.pickCorruptionIcon(this.mouse.x, this.mouse.y) : null,
+      feature = idle && !at && !this.radar?.contains(this.mouse.x, this.mouse.y) ? this.pickFeatureIcon(this.mouse.x, this.mouse.y) : null;
+    if (feature) {
+      const type = this.galaxy.planets[feature.p].type,
+        style = feature.style;
+      tips.hover({
+        id: 'feature:' + feature.p + ':' + style.tag,
+        key: 'feature:' + feature.p + ':' + style.tag,
+        show: () => encyclopedia.showInfo(feature.icon, db.t(type.str(style.title).trim()), db.t(type.list(style.body)[0] || ''))
+      });
+      return;
+    }
+    const free = idle && !at && !this.radar?.contains(this.mouse.x, this.mouse.y),
+      orbit = free ? this.pickStack(this.lastSpots, this.mouse.x, this.mouse.y) : null,
+      ground = free && !orbit?.f ? this.pickStack(this.lastSurfaceSpots, this.mouse.x, this.mouse.y) : null,
+      stack = orbit?.f ? orbit : ground && !ground.empty ? ground : null,
+      fleet = stack ? this.fleetTip(stack) : null;
+    if (at) {
+      const C = db.constants,
+        split = n =>
+          C.str(n)
+            .split(/[\s,]+/)
+            .filter(Boolean),
+        marks = split('Corruption_Mission_Requirement_Icon_Name');
+      tips.hover({
+        id: 'mark:' + at.p + ':' + at.type,
+        key: 'mark:' + at.p + ':' + at.type,
+        show: () => {
+          if (at.type === -1) {
+            encyclopedia.showInfo(marks[9] || '', db.t('TEXT_CORRUPTION_ENCYCLOPEDIA_TITLE'), '');
+            encyclopedia.linked(db.t('TEXT_TOOLTIP_CLICK_FOR_INFO'), this.mouse.x, this.mouse.y);
+          } else
+            encyclopedia.showInfo(
+              marks[at.type] || '',
+              db.t(split('Corruption_Planet_Icon_Encyclopedia_Name')[at.type]),
+              db.t(split('Corruption_Planet_Icon_Encyclopedia_Desc')[at.type])
+            );
+        }
+      });
+      if (at.type === -1 && tips.popup) encyclopedia.moveLinked(this.mouse.x, this.mouse.y);
+    } else if (fleet)
+      tips.hover({
+        id: stack.f ? 'fleet:' + stack.p + ':' + stack.displaySlot + ':' + stack.f.owner : 'army:' + stack.p,
+        key: 'fleet:' + fleet.key,
+        show: () => encyclopedia.showFleet(fleet)
+      });
+    else {
+      const planet =
+        idle &&
+        !orbit &&
+        !ground &&
+        this.hover >= 0 &&
+        !this.radar?.contains(this.mouse.x, this.mouse.y) &&
+        !this.overview?.covers(this.mouse.x, this.mouse.y)
+          ? this.planetTip(this.hover)
+          : null;
+      tips.hover(
+        planet ? { id: 'planet:' + planet.key, key: 'planet:' + planet.state, show: () => encyclopedia.showPlanet(planet) } : null
+      );
+    }
+  }
+
+  updatePointer() {
+    const dragging = !!this.dragFleet || this.dragGround !== undefined,
+      x = this.mouse.x,
+      y = this.mouse.y;
+    let grab = false;
+    if (!dragging && this.mouse.in !== false && !this.battle && !this.controlsLocked && !this.radar?.contains(x, y)) {
+      const spot = this.pickStack(this.lastSpots, x, y),
+        fleets = spot?.fleets || (spot?.f ? [spot.f] : []);
+      grab = fleets.some(f => f.owner === this.me && !f.leg && f.units.length);
+      if (!grab && !spot?.f) {
+        const ground = this.pickStack(this.lastSurfaceSpots, x, y);
+        grab = !!ground && this.galaxy.planets[ground.p].garrison.some(u => u.owner === this.me);
+      }
+    }
+    (this.pointers ||= new Pointers(this.renderer.domElement)).set(dragging ? 'POINTER_GRABBING' : grab ? 'POINTER_CAN_GRAB' : null);
+  }
+
+  refreshZoomedInfo() {
+    const panel = this.galacticLog?.zoomed,
+      button = this.overview?.infoButton;
+    if (!panel) return;
+    const tutorial = this.galaxy.players.find(p => p.faction === this.me)?.tutorial,
+      i = this.view.planet,
+      open =
+        !!button &&
+        !button.hidden &&
+        !this.overview.root.hidden &&
+        this.view.zoom === 1 &&
+        !this.battle &&
+        !tutorial &&
+        !document.body.classList.contains('commandbar-hidden');
+    const data = open && i >= 0 ? this.planetTip(i) : null;
+    if (!data) {
+      if (panel.shown) panel.hide();
+      return;
+    }
+    panel.anchorFn = () => {
+      const r = button.getBoundingClientRect(),
+        k = this.overlayScale(),
+        back = panel.component('ENCYCLOPEDIA_BACK'),
+        size = parseFloat(back?.val('Size')) || 262,
+        shift = parseFloat(back?.val('Default_Offset')) || 0,
+        x = (r.left + r.width / 2) / k;
+      return [Math.min(x, innerWidth / k - size - shift - 12 / k), (innerHeight - (r.top + r.height / 2)) / k];
+    };
+    if (panel.shown !== 'planet:' + data.state) panel.showPlanet(data);
+  }
+
+  planetTip(i) {
+    const g = this.galaxy,
+      p = g.planets[i],
+      v = p && !p.background && intelligence(g, p);
+    if (!v?.discovered) return null;
+    const C = db.constants,
+      owner = displayOwner(g, p),
+      type = p.currentCorruption ?? -1,
+      corruptSide = C.str('Corrupt_Side_Name');
+    const corrupted = type >= 0 && !db.faction(p.owner)?.bool('Benefits_From_Corruption');
+    const corruption = corrupted
+      ? {
+          text:
+            db.t(
+              C.str('Corruption_Planet_Icon_Encyclopedia_Name')
+                .split(/[\s,]+/)
+                .filter(Boolean)[type]
+            ) || db.t('TEXT_ENCYCLOPEDIA_PLANET_CORRUPTED'),
+          color: this.factionColor(corruptSide)
+        }
+      : null;
+    const space = [v.spaceLevel ? p.spaceLevel || 0 : 0, Math.min(5, planetMaxStarbase(p))];
+    const land = [v.groundLevel ? p.groundStructures.length : 0, Math.min(9, planetMaxGroundSlots(p))];
+    const data = {
+      key: i,
+      type: p.type,
+      name: this.planetViews[i]?.name || db.t(p.type.str('Text_ID')) || p.name,
+      color: this.factionColor(owner),
+      corruption,
+      destroyed: !!p.destroyed,
+      space,
+      land
+    };
+    const marks = this.galacticLog?.encyclopedia?.comps?.get('G_PLANET_FLEET')?.val('Icon_Alternate_Texture_Name').trim().split(/\s+/).filter(Boolean) || [],
+      side = n => String(C.str(n) || '').toUpperCase(),
+      held = String(p.owner || '').toUpperCase();
+    data.emblem = marks[held === side('Good_Side_Name') ? 0 : held === side('Evil_Side_Name') ? 1 : 2] || '';
+    data.state = [i, owner, type, data.destroyed, space, land, data.emblem].join('|');
+    return data;
+  }
+
+  fleetTip(spot) {
+    const g = this.galaxy,
+      planet = g.planets[spot.p],
+      v = intelligence(g, planet),
+      friendly = f => relation(this.me, f.owner) === 0,
+      army = !spot.f,
+      lead = army ? { owner: planet.owner, units: spot.units } : spot.f;
+    const here = army ? [lead] : g.fleets.filter(f => f.planet === spot.p && !f.leg && f.units.length);
+    const hostile = !friendly(lead),
+      listed = army ? here : hostile ? here.filter(f => !friendly(f)) : here.filter(f => friendly(f) && (f.slot ?? 0) === (lead.slot ?? 0));
+    const stealthy = f => f.units.every(u => strategicStealth(u, f.owner)),
+      nodes = new Map();
+    let reveal = !hostile,
+      countOnly = false;
+    for (const f of listed) {
+      if (hostile) {
+        if (stealthy(f)) continue;
+        if (army ? v?.groundContents : v?.fleetContents) reveal = true;
+        else if (army ? v?.groundCount : v?.fleetOverlay) countOnly = true;
+        else continue;
+      }
+      for (const u of f.units) {
+        const type = u.carries || u.type;
+        let n = nodes.get(type);
+        if (!n) nodes.set(type, (n = { type, count: 0, unit: u, fleet: f }));
+        n.count++;
+      }
+    }
+    if (!nodes.size) return null;
+    const list = [...nodes.values()].sort((a, b) => typeRank(a.type) - typeRank(b.type));
+    const first = list[0],
+      faction = key => String(key || '').toUpperCase(),
+      owner = faction(first.fleet.owner),
+      C = db.constants;
+    const titleKey =
+      (owner === faction(C.str('Good_Side_Name'))
+        ? 'TEXT_GOOD_'
+        : owner === faction(C.str('Evil_Side_Name'))
+          ? 'TEXT_EVIL_'
+          : owner === faction(C.str('Corrupt_Side_Name'))
+            ? 'TEXT_CORRUPT_'
+            : 'TEXT_PIRATE_') + (army ? 'LAND_GARRISON' : 'SPACE_FLEET');
+    const stealth = listed.every(stealthy),
+      raid = !army && listed.every(f => isRaidForce(f));
+    const strongest =
+      countOnly && !reveal && v && v.mask & VIS.MOST_POWERFUL
+        ? list.reduce((b, n) => (!b || n.type.num('Damage', 0) > b.type.num('Damage', 0) ? n : b), null)
+        : null;
+    const known = n =>
+      reveal ||
+      n === strongest ||
+      n.type.list('CategoryMask').some(m => /^super$/i.test(m)) ||
+      unitVisible(g, n.unit, this.me, planet, { ground: army, owner: n.fleet.owner });
+    const cells = list.map(n => ({
+      icon: known(n) ? n.type.str('Icon_Name') || 'i_button_temporary.tga' : 'i_button_unknown.tga',
+      label: n.count >= 2 ? 'x' + n.count : '',
+      badge: known(n) && strategicStealth(n.unit, n.fleet.owner)
+    }));
+    const shown = spot.units || spot.f.units,
+      picture = this.stackPicture(shown, lead.owner, army ? this.groundComp : this.fleetComp, false, shown.length);
+    if (!picture) return null;
+    const pop = list.reduce((s, n) => s + n.type.num('Population_Value', 0) * n.count, 0),
+      body = raid
+        ? db.t('TEXT_RAID_FLEET') + (stealth ? ', ' + db.t('TEXT_STEALTH_FLEET') : '')
+        : stealth
+          ? db.t('TEXT_STEALTH_FLEET')
+          : '';
+    const key = [
+      spot.p,
+      army ? 'army' : spot.displaySlot,
+      owner,
+      pop,
+      stealth,
+      raid,
+      reveal,
+      countOnly,
+      cells.map(c => c.icon + c.label + c.badge).join(',')
+    ].join('|');
+    return { key, picture, title: db.t(titleKey), pop, stealth, raid, body, cells };
+  }
+
+  pickSpecial(x, y) {
+    const ui = this.overlayScale(),
+      rect = iconCanvasRect(this.specialComp.textures[0]);
+    const hw = ((rect?.w ?? 36) / 2) * this.specialComp.scale * ui,
+      hh = ((rect?.h ?? 45) / 2) * this.specialComp.scale * ui;
+    return (this.lastSpecialSpots || []).find(s => Math.abs(s.x - x) <= hw && Math.abs(s.y - y) <= hh) || null;
+  }
+
+  mergeDraggedStack() {
+    const f = this.dragFleet,
+      planet = this.galaxy.planets[f.planet];
+    // a pointer drag runs on one machine only: in a network game it must not reshape the shared fleet list
+    if (!planet || f.leg || this.fleetCombine === false || this.net) return;
+    const slot = f.slot ?? 0,
+      own = this.galaxy.fleets.filter(x => x.owner === this.me && x.planet === f.planet && !x.leg && x.units.length),
+      group =
+        slot === 0
+          ? own.filter(x => (x.slot ?? 0) === 0)
+          : slot === 2 && planet.owner !== this.me
+            ? own.filter(x => [0, 2].includes(x.slot ?? 0))
+            : [];
+    if (group.length < 2) return;
+    const target = (slot === 2 && group.find(x => x.slot === 2)) || group[0];
+    for (const o of group) {
+      if (o === target) continue;
+      target.units.push(...o.units);
+      o.units = [];
+    }
+    this.galaxy.fleets = this.galaxy.fleets.filter(x => x.units.length || x.leg);
+    this.dragFleet = target;
+    this.galacticBattleChanged();
+    this.story?.generic('merge_fleets');
+  }
+
+  specialSpots(ui) {
+    const f = this.dragFleet,
+      out = [];
+    if (!f || f.owner !== this.me) return out;
+    const record = f.units[0] || null;
+    const hero = record && isHero(record);
+    for (const p of this.galaxy.planets) {
+      if (p.background || !(p.index === f.planet || this.dragReach?.has(p.index)) || !intelligence(this.galaxy, p)?.discovered) continue;
+      const raid = raidCapable(this.galaxy, f, p.index);
+      let slot = raid ? RAID_SLOT() : null;
+      if (!slot && this.forcedSlots)
+        for (const [kind, at] of Object.entries(this.forcedSlots))
+          if (at === p.index) {
+            slot =
+              kind === 'raid'
+                ? RAID_SLOT()
+                : SLOTS.find(s => s.code === { steal: 1, smuggle: 5, blackmarket: 9, sabotage: 2, corrupt: 7 }[kind]) || null;
+            if (slot) break;
+          }
+      let slotRecord = record;
+      if (!slot) {
+        const destroyer = this.planetDestroyerSlot(f, p);
+        if (destroyer) ({ slot, record: slotRecord } = destroyer);
+      }
+      if (!slot && hero && f.units.length === 1) slot = slotFor(this, record, p, f.owner);
+      if (!slot) continue;
+      const point = this.overlayPoint(p.pos, this.specialComp.offset[0], 0, ui);
+      if (point) out.push({ p: p.index, slot, record: raid ? null : slotRecord, raid, ...point });
+    }
+    return out;
+  }
+
+  // The destroy-planet slot is offered for any fleet that carries a planet destroyer, whatever else it holds.
+  planetDestroyerSlot(fleet, planet) {
+    for (const record of fleet.units) {
+      if (!hasPlanetDestruction(record.carries || record.type)) continue;
+      const slot = slotFor(this, record, planet, fleet.owner);
+      if (slot?.code === 6) return { slot, record };
+    }
+    return null;
+  }
+
+  get busy() {
+    return !!(this.battle || this.pendingBattle?.busy);
+  }
+
+  isHuman(faction) {
+    return this.galaxy ? isHumanFaction(this.galaxy, faction) : String(faction || '').toUpperCase() === String(this.me || '').toUpperCase();
+  }
+  playable(humans) {
+    if (humans.length >= 2) return true;
+    if (!humans.length) return false;
+    if (this.setup.singlePlayerCampaign) return true;
+    // one human side against the AI is fought too; the other players watch
+    const k = x => String(x || '').toUpperCase();
+    return humans.some(f => (this.setup.players || []).some(p => p.human && !p.left && k(p.faction) === k(f)));
+  }
+  humanFor(faction) {
+    const g = this.galaxy,
+      humans = g?.humans;
+    if (!humans || humans.length < 2) return this.me;
+    const players = g.players.filter(p => humans.includes(String(p.faction).toUpperCase()));
+    return (players.find(p => relation(faction, p.faction) === 1) || players[0])?.faction || this.me;
+  }
+  storyLocal(plotOwner) {
+    if (!this.net && !this.setup.net) return this.me || this.galaxy?.active;
+    if (plotOwner && this.isHuman(plotOwner)) return plotOwner;
+    return this.setup.players?.find(p => p.human && this.isHuman(p.faction))?.faction || this.me;
+  }
+  storyAudience(owner) {
+    return !this.setup.net || String(this.storyLocal(owner) || '').toUpperCase() === String(this.me || '').toUpperCase();
+  }
+  playerName(faction) {
+    const ps = (this.setup.players || []).filter(
+      q => q.human && !q.left && String(q.faction).toUpperCase() === String(faction).toUpperCase()
+    );
+    return ps.length ? ps.map(p => p.name || 'Player').join(' & ') : db.t(db.faction(faction)?.str('Text_ID')) || faction;
+  }
+  get speeds() {
+    return STRATEGIC_FRAMES.map(f => f / 30);
+  }
+  get anyoneSetsSpeed() {
+    return true;
+  }
+  speedChanged(player, pid) {
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    (this.speedChanges ||= []).push(now);
+    if (this.setup.net) this.setup.net.sessionSpeed = this.speed;
+    this.message(`${player?.name || ''}: ${db.t('TEXT_GAME_SPEED_CHANGED') || 'Game speed changed'}`);
+    if (pid !== this.localPid) this.audio?.play('GUI_Common_Chat_Receive');
+  }
+  speedLocked() {
+    if (!this.net) return false;
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    this.speedChanges = (this.speedChanges || []).filter(t => now - t < 45000);
+    return this.speedChanges.length > 1;
+  }
+
+  multiplayerGalaxy(g) {
+    const key = x => String(x || '').toUpperCase(),
+      slots = this.setup.players || [],
+      humans = slots.filter(p => p.human),
+      opt = this.setup.options || {};
+    g.humans = [...new Set(humans.map(p => key(db.faction(p.faction)?.name || p.faction)))];
+    const chosen = new Set(slots.map(p => key(db.faction(p.faction)?.name || p.faction)));
+    const neutral = [...db.factions.values()].find(f => f.bool('Is_Neutral'))?.name || null;
+    const absent = f => {
+      const t = db.faction(f);
+      return !!t && !chosen.has(key(t.name)) && !t.bool('Create_Player_In_Multiplayer_Games', !t.bool('Is_Playable'));
+    };
+    const gone = new Set(this.setup.singlePlayerCampaign ? [] : g.players.filter(p => absent(p.faction)).map(p => key(p.faction)));
+    if (gone.size) {
+      const theirs = u => gone.has(key(u.owner));
+      g.players = g.players.filter(p => !gone.has(key(p.faction)));
+      g.fleets = g.fleets.filter(f => !gone.has(key(f.owner)));
+      for (const p of g.planets) {
+        p.garrison = p.garrison.filter(u => !theirs(u));
+        p.groundStructures = p.groundStructures.filter(u => !theirs(u));
+        p.orbitalStructures = p.orbitalStructures.filter(u => !theirs(u));
+        if (p.station && gone.has(key(p.stationOwner || p.owner))) {
+          p.station = null;
+          p.stationOwner = null;
+          p.spaceLevel = 0;
+        }
+        if (gone.has(key(p.owner))) p.owner = neutral;
+      }
+    }
+    if (!this.setup.restore && !this.setup.singlePlayerCampaign)
+      for (const p of g.players) {
+        const home = g.planets[p.home];
+        if (!home) continue;
+        for (const name of db.faction(p.faction)?.list('Multiplayer_Campaign_Heroes') || []) {
+          const type = db.type(name);
+          if (type && !ownedTypes(g, p.faction).some(t => key(t.name) === key(type.name))) placeStartingForce(home, p.faction, type, g.fleets);
+        }
+      }
+    const custom = g.campaign.bool('Supports_Custom_Settings') && !this.setup.singlePlayerCampaign && !this.setup.restore;
+    for (const p of g.players) {
+      // a human slot wins over an AI slot on the same faction (that faction is in g.humans either way)
+      const mine = s => key(db.faction(s.faction)?.name || s.faction) === key(p.faction),
+        slot = slots.find(s => s.human && mine(s)) || slots.find(mine);
+      if (!slot) continue;
+      if (!slot.human && slot.difficulty) p.difficulty = slot.difficulty; // each AI slot keeps its own difficulty
+      p.humanType = slot.human ? this.setup.humanTypes?.[key(p.faction)] || 'Human' : undefined;
+      p.ai = slot.human ? p.humanType : null;
+      if (custom && Number.isFinite(+opt.credits)) p.credits = +opt.credits;
+      if (custom && Number.isFinite(+opt.maxTech)) p.maxTech = +opt.maxTech;
+      if (custom && Number.isFinite(+opt.tech)) p.tech = Math.min(p.maxTech || +opt.tech, +opt.tech);
+    }
+    const sideOf = s => key(db.faction(s.faction)?.name || s.faction);
+    slots.forEach((s, i) => {
+      if (!s.human && slots.some((o, j) => sideOf(o) === sideOf(s) && (o.human || j < i)))
+        console.warn(`multiplayer: computer slot ${i} (${s.faction}) is ignored, that faction already has a player`);
+    });
+    const mine = humans.find(p => p.peer === this.setup.net.me);
+    this.localFaction = db.faction(mine?.faction)?.name || g.players.find(p => key(p.faction) === g.humans[0])?.faction;
+    const ai = slots.find(p => !p.human && p.difficulty);
+    if (ai && !this.setup.difficulty) this.setup.difficulty = ai.difficulty;
+  }
+
+  async startNet() {
+    this.mpBattles = new MpBattles(this);
+    this.speed = this.setup.net.sessionSpeed ?? 1;
+    this.net = new GalacticNet(this, this.setup.net);
+    this.message('Waiting for the other players...');
+    await this.net.ready();
+    if (typeof window !== 'undefined') window.stallLog = this.net.lock.stalls;
+  }
+
+  storyPartner(pid) {
+    const cfg = this.setup.players?.[pid];
+    if (!cfg || !cfg.human || cfg.left) return false;
+    const side = String(db.faction(cfg.faction)?.name || cfg.faction || '').toUpperCase();
+    return side === String(this.storyLocal() || '').toUpperCase() || !!this.story?.hasSide?.(side);
+  }
+  asStorySide(pid, fn) {
+    const side = String(db.faction(this.setup.players?.[pid]?.faction)?.name || '').toUpperCase();
+    return this.story?.asSide ? this.story.asSide(side, fn) : fn();
+  }
+  storyZoom(pid, i, out) {
+    const p = this.galaxy.planets[i];
+    if (p && this.storyPartner(pid))
+      this.asStorySide(pid, () => this.story?.signal(out ? 'STORY_ZOOM_OUT_PLANET' : 'STORY_ZOOM_INTO_PLANET', p.type.name));
+  }
+  storySelect(pid, i) {
+    const p = this.galaxy.planets[i];
+    if (p && this.storyPartner(pid)) this.asStorySide(pid, () => this.story?.signal('STORY_SELECT_PLANET', p.type.name));
+  }
+  scriptClick(pid, name, native) {
+    const cfg = this.setup.players?.[pid];
+    if (!cfg) return;
+    // a native click must name one of the galaxy screen's own buttons
+    if (native && this.scriptUI?.nativeControls && !this.scriptUI.nativeControls.has(name)) return;
+    const run = () => {
+      this.uiPid = pid;
+      try {
+        if (native) this.asStorySide(pid, () => this.story?.clickGUI(name));
+        else this.asStorySide(pid, () => this.scriptUI?.click(name, false, true));
+      } finally {
+        this.uiPid = undefined;
+      }
+    };
+    if (cfg.peer === 0) return run();
+    const faction = this.story?.clickFaction(name);
+    if (faction) {
+      (this.menuFactions ||= {})[pid] = faction;
+      if (pid === this.localPid)
+        this.message(`${db.t(db.faction(faction)?.str('Text_ID')) || faction}: your side when the host starts the game.`);
+    } else if (this.storyPartner(pid)) {
+      // A player sharing the story's side (co-op on one faction) uses its scripted buttons as the host does:
+      // build filters, planet displays and the like.
+      run();
+    } else if (pid === this.localPid && !this.toldHostOnly) {
+      this.toldHostOnly = true;
+      this.message('Only the host sets this up; the faction buttons choose your own side.');
+    }
+  }
+
+  // Whether player `pid` plays the same faction as this machine's player (co-op on one side).
+  sameSide(pid) {
+    const side = i => String(db.faction(this.setup.players?.[i]?.faction)?.name || this.setup.players?.[i]?.faction || '').toUpperCase();
+    return pid === this.localPid || (!!side(pid) && side(pid) === side(this.localPid));
+  }
+
+  get held() {
+    return (this.scriptPauses || 0) > 0 || !!this.holds?.size;
+  }
+  scriptPause(on) {
+    this.scriptPauses = Math.max(0, (this.scriptPauses || 0) + (on ? 1 : -1));
+  }
+  holdForDialog(request, owner) {
+    if (!this.setup.net || !request?.id) return;
+    const audience = String(this.storyLocal(owner) || '').toUpperCase();
+    const pids = (this.setup.players || [])
+      .map((p, i) => (p.human && !p.left && String(p.faction).toUpperCase() === audience ? i : -1))
+      .filter(i => i >= 0);
+    if (!pids.length) return;
+    (this.holds ||= new Map()).set(request.id, new Set(pids));
+    if (!pids.includes(this.localPid))
+      this.message(`Waiting for ${pids.map(i => this.setup.players[i].name || 'Player').join(', ')} to read the briefing...`);
+  }
+  dialogDone(pid, id) {
+    const waiting = this.holds?.get(id);
+    if (!waiting) return;
+    waiting.delete(pid);
+    if (waiting.size) return;
+    this.holds.delete(id);
+    this.story?.generic?.('close_story_dialog');
+  }
+
+  execute(pid, cmd) {
+    const faction = this.setup.players?.[pid]?.faction;
+    if (!faction) return {};
+    this.actingPid = pid;
+    let r;
+    try {
+      r = this.asFaction(faction, () => runCommand(this, faction, cmd)) || {};
+    } finally {
+      this.actingPid = undefined;
+    }
+    if (r.layout) this.mergeFleets();
+    this.syncFleetViews();
+    if ((r.layout || cmd.c === 'marker') && this.baseLayout?.open) this.baseLayout.refresh();
+    return r;
+  }
+  hashState() {
+    return galaxyHash(this);
+  }
+  get localPid() {
+    return (this.setup.players || []).findIndex(p => p.human && p.peer === this.setup.net?.me);
+  }
+  netPlayer(pid) {
+    const cfg = this.setup.players?.[pid];
+    return cfg
+      ? { name: cfg.name || this.playerName(cfg.faction), team: String(cfg.faction).toUpperCase(), faction: cfg.faction, left: !!cfg.left }
+      : null;
+  }
+  takeOver(player, pid) {
+    const cfg = this.setup.players?.[pid],
+      g = this.galaxy,
+      id = String(cfg?.faction || '').toUpperCase();
+    if (!cfg || !id) return false;
+    cfg.left = true;
+    for (const [id, waiting] of this.holds || []) if (waiting.has(pid)) this.dialogDone(pid, id);
+    if ((this.setup.players || []).some(p => p.human && !p.left && String(p.faction).toUpperCase() === id)) {
+      this.mpBattles?.left(cfg.faction, pid, false);
+      return false;
+    }
+    if (g.humans) g.humans = g.humans.filter(f => f !== id);
+    const p = g.players.find(q => String(q.faction).toUpperCase() === id);
+    if (p) p.ai = db.faction(p.faction)?.str('Basic_AI') || null;
+    this.mpBattles?.left(cfg.faction, pid, true);
+    this.ai?.reconcile?.().catch(e => console.warn('takeover', e));
+    return !!p?.ai;
+  }
+  commandResult(cmd, r) {
+    if (!r) return;
+    if (r.why) {
+      this.audio?.play('GUI_Bad_Sound');
+      return;
+    }
+    if (r.ok && cmd.c === 'build') this.audio?.play(r.type.str('SFXEvent_Build_Started'));
+    if (r.ok && cmd.c === 'cancel') this.audio?.play(r.type.str('SFXEvent_Build_Cancelled'));
+    this.ui?.refresh();
+    this.overview?.refresh();
+  }
+  chatLine(from, text, team, mine) {
+    if (!from) return;
+    this.message(chatText(from, text, team));
+    if (!mine) this.audio?.play('GUI_Common_Chat_Receive');
+  }
+  async openChat() {
+    if (this.chatDlg) {
+      this.chatDlg.edit('IDC_IME_EDITBOX')?.focus();
+      return;
+    }
+    if (this.chatOpening) return;
+    this.chatOpening = true;
+    const dlg = await openDialog('IDD_INGAME_CHAT_DIALOG', { modal: false }).catch(() => null);
+    this.chatOpening = false;
+    if (!dlg) return;
+    this.chatDlg = dlg;
+    let team = !!this.chatTeam;
+    dlg.check('IDC_TEAM_MEMBERS_ONLY', team, v => {
+      team = this.chatTeam = v;
+      box?.focus();
+    });
+    const box = dlg.edit('IDC_IME_EDITBOX');
+    const close = () => {
+      dlg.close();
+      this.chatDlg = null;
+    };
+    if (!box) {
+      close();
+      return;
+    }
+    box.maxLength = CHAT_MAX;
+    box.addEventListener('keydown', e => {
+      e.stopPropagation();
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        if (box.value.trim()) this.audio?.play('GUI_Common_Chat_Send');
+        this.net?.lock.say(box.value, team);
+        close();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        close();
+      }
+    });
+    box.focus();
+  }
+
+  order(cmd) {
+    if (!cmd) return null;
+    const g = this.galaxy;
+    if (cmd.c === 'move') this.fleetVoice(g.fleets[cmd.f]?.units);
+    else if (cmd.c === 'embark') this.groundVoice(cmd.p);
+    if (this.net) {
+      this.net.lock.command(cmd);
+      return null;
+    }
+    const r = runCommand(this, this.me, cmd);
+    this.syncFleetViews();
+    return r;
+  }
+  // Sending ground units up to orbit (or on to another planet) is a move order, so it gets the same acknowledgement
+  // as moving a fleet; it used to be silent.
+  groundVoice(p) {
+    this.fleetVoice(this.galaxy.planets[p]?.garrison.filter(u => !u.dead && String(u.owner).toUpperCase() === String(this.me).toUpperCase()));
+  }
+  fleetVoice(units) {
+    if (this.paused) return;
+    const ranks = (this.commandRanks ||= db.constants
+        .str('Unit_Command_Rankings_By_Category')
+        .split(',')
+        .map(n => categoryMask(n))),
+      none = { t: null, cat: -1, rank: -1 };
+    const scored = t => {
+      const m = t ? t.list('CategoryMask').reduce((a, n) => a | categoryMask(n), 0n) : 0n,
+        cat = m ? ranks.findIndex(r => (r & m) !== 0n) : -1;
+      return cat < 0 ? none : { t, cat, rank: t.num('Ranking_In_Category', 0) };
+    };
+    const better = (best, c) => {
+      if (!c.t) return best;
+      const lower = best.cat === -1 || c.cat < best.cat;
+      if (!lower && !(best.rank === -1 || c.rank < best.rank)) return best;
+      return { t: c.t, cat: lower ? c.cat : best.cat, rank: c.rank };
+    };
+    let best = none;
+    for (const u of units || []) {
+      if (u.dead) continue;
+      const own = carriedCompany(u) || u.type;
+      best = better(best, scored(own));
+      best = better(
+        best,
+        own.list('Company_Units').reduce((b, n) => better(b, scored(db.type(n))), none)
+      );
+    }
+    const t = best.t,
+      line = t && (t.str('SFXEvent_Fleet_Move').trim() || t.str('SFXEvent_Move').trim());
+    if (line) this.audio?.play(line);
+  }
+  switchSides(target = '') {
+    if (this.setup.net) return false;
+    const g = this.galaxy,
+      list = g.players,
+      from = list.findIndex(p => String(p.faction).toUpperCase() === String(this.me).toUpperCase()),
+      to = switchTarget(list.length, from, i => !!db.faction(list[i].faction)?.bool('Is_Debug_Switchable_To', false), i => list[i].faction, target);
+    if (to === from || !list[to]) return false;
+    const faction = db.faction(list[to].faction)?.name || list[to].faction;
+    g.active = faction;
+    if (g.humans) g.humans = [String(faction).toUpperCase()];
+    this.me = faction;
+    if (this.localFaction) this.localFaction = faction;
+    this.ai?.reconcile().catch(() => {});
+    this.ui?.refresh();
+    return true;
+  }
+  asFaction(faction, fn) {
+    const me = this.me,
+      audio = this.audio;
+    if (String(faction).toUpperCase() === String(me).toUpperCase()) return fn();
+    this.me = faction;
+    this.audio = SILENT;
+    try {
+      return fn();
+    } finally {
+      this.me = me;
+      this.audio = audio;
+    }
+  }
+  syncFleetViews() {
+    if (!this.fleetViews) return;
+    this.mergeFleets?.();
+    for (const f of this.galaxy.fleets) if (!this.fleetViews.has(f)) this.fleetView(f);
+    const live = new Set(this.galaxy.fleets);
+    for (const [f, v] of this.fleetViews)
+      if (!live.has(f)) {
+        if (v?.inst) this.scene.remove(v.inst.root);
+        this.fleetViews.delete(f);
+      }
+  }
+  transferUnits(f, slot, recs, tf) {
+    return transferFleetUnits(this.galaxy, f, this.me, slot, recs, tf);
+  }
+  embarkFresh(p, slot) {
+    return embarkGround(this.galaxy, p, this.me, { fresh: true, slot });
+  }
+  dropUnits(s, t) {
+    return dropOverviewUnits(this, s, t);
+  }
+  queueBuild(p, type) {
+    return queueUnit(this.galaxy, p, this.me, type);
+  }
+  cancelBuild(p, item) {
+    return cancelProduction(this.galaxy, p, this.me, item);
+  }
+  activateHeroSlot(rec, p, owner) {
+    return activateSlot(this, rec, p, owner);
+  }
+  sellRecord(rec, faction = this.me) {
+    if (!sellRecord(this.galaxy, rec, faction)) return false;
+    const object = this.story?.objectWrappers?.get(rec)?.__object;
+    if (object) object.dead = true;
+    this.galacticBattleChanged();
+    this.ui?.refresh();
+    this.overview?.refresh();
+    return true;
+  }
+
+  startBattle(p, attacker, defender, mode = 'space', options = {}) {
+    this.setFastForward(false);
+    const C = db.constants;
+    const planet = this.galaxy.planets[p],
+      player = this.galaxy.players.find(p => p.faction === defender),
+      attackingPlayer = this.galaxy.players.find(p => p.faction === attacker);
+    if (mode === 'space') {
+      planet.lastSpaceConflict = this.galaxy.time;
+      if (player) player.lastSpaceDefense = this.galaxy.time;
+      if (attackingPlayer) attackingPlayer.lastSpaceAttack = this.galaxy.time;
+    } else {
+      planet.lastGroundConflict = this.galaxy.time;
+      if (player) player.lastGroundDefense = this.galaxy.time;
+      if (attackingPlayer) attackingPlayer.lastGroundAttack = this.galaxy.time;
+    }
+    this.ai?.plans?.conflict?.(planet, [attacker, defender], mode === 'space', true);
+    this.planetInfo.close();
+    this.galacticLog?.close();
+    this.radar?.flash(p);
+    this.battleFlash = p;
+    if (!this.noSave && !this.net) {
+      // the autosave remembers who attacks, so loading it asks for the same battle again
+      this.launchingBattle = { p, attacker, defender, mode, options };
+      try {
+        putSave(snapshot(this, db.t('TEXT_GUI_AUTO_SAVE')), 'autosave').catch(e => console.warn('autosave', e));
+      } catch (e) {
+        console.warn('autosave', e);
+      } finally {
+        this.launchingBattle = null;
+      }
+    }
+    if (mode === 'land' && attacker === this.me) this.audio?.play(db.faction(this.me)?.str('SFXEvent_Land_Invasion_Commencing'));
+    this.battle = {
+      p,
+      attacker,
+      defender,
+      mode,
+      ...options,
+      t: 0,
+      zoom: C.num('GMC_Battle_Zoom_Time', 1),
+      fade: C.num('GMC_Battle_Fade_Time', 0.75)
+    };
+    this.select(-1);
+    if (this.mpBattles) this.mpBattles.begin(this.battle);
+    if (!this.fadeEl) {
+      this.fadeEl = document.createElement('div');
+      this.fadeEl.style.cssText = 'position:fixed;inset:0;background:#000;opacity:0;pointer-events:none;z-index:5';
+      document.body.appendChild(this.fadeEl);
+    }
+  }
+
+  autoResolveFor(b) {
+    return { allowed: this.pendingBattle.allowed(b), contrast: packContrast(this.ai?.plans?.autoContrast) };
+  }
+
+  blackMarketOwned() {
+    return Object.fromEntries(this.galaxy.players.map(p => [p.faction, (p.blackMarket || []).slice()]));
+  }
+
+  // What the galaxy's scripts set in GlobalValue (EaW-X stores its MOD_ID there from GameScoring) is there for the
+  // battle's scripts too.
+  globalValues() {
+    return plainGlobalValues(this.story?.values);
+  }
+
+  techLevels() {
+    return Object.fromEntries(this.galaxy.players.map(p => [p.faction, p.tech || 0]));
+  }
+
+  galacticPerceptions(b) {
+    const out = {},
+      planet = this.galaxy.planets[b.p];
+    if (!this.ai) return out;
+    for (const player of this.galaxy.players) {
+      const brain = this.ai.controllers.get(String(player.faction || '').toUpperCase())?.brain || this.ai.shared;
+      if (!brain) continue;
+      const values = {};
+      for (const name of brain.eq.keys()) {
+        try {
+          const v = this.ai.evaluate(name, player.faction, planet);
+          if (Number.isFinite(v)) values[name] = v;
+        } catch (error) {}
+      }
+      out[String(player.faction).toUpperCase()] = values;
+    }
+    return out;
+  }
+
+  tacticalTreasury(b) {
+    const out = {};
+    for (const side of [b.attacker, b.defender]) {
+      const player = this.galaxy.players.find(p => p.faction === side);
+      if (!player) continue;
+      const id = String(side).toUpperCase(),
+        c = !this.isHuman(side) ? this.ai?.controllers.get(id) : null,
+        parts = [];
+      if (c) {
+        const allowance = this.ai.goals.sides.get(id)?.on?.tactical || new Map();
+        for (const [name, share] of allowance) {
+          const cat = c.budget.category(name);
+          if (!cat || !(share > 0) || !(cat.total > 0)) continue;
+          parts.push([name, Math.min(cat.total, Math.max(0, share * cat.total))]);
+        }
+      }
+      out[id] = {
+        credits: player.credits || 0,
+        ai: !!c,
+        share: parts.reduce((n, [, v]) => n + v, 0),
+        parts,
+        adjust: c?.adjustment?.credit ?? 1,
+        cap: creditCap(this.galaxy, side)
+      };
+    }
+    return out;
+  }
+
+  applyTacticalCredits(r) {
+    for (const [id, t] of Object.entries(r.credits || {})) {
+      const player = this.galaxy.players.find(p => String(p.faction).toUpperCase() === id);
+      if (!player) continue;
+      player.credits = Math.max(0, t.credits);
+      const budget = this.ai?.controllers.get(id)?.budget;
+      if (!budget || !t.ai) continue;
+      for (const [name, part] of t.parts || []) {
+        const cat = budget.category(name);
+        if (cat) cat.total -= part;
+      }
+      for (const cat of budget.categories.values()) cat.total += (t.delta || 0) * cat.weight;
+      budget.service();
+    }
+  }
+
+  battlePlayers(b, myTeam) {
+    const human = { human: true, team: myTeam, auto: true, color: '#3686f2' },
+      cpu = { human: false, team: 1 - myTeam, auto: true, color: '#e0352b', difficulty: this.setup.difficulty || 'medium' };
+    if (!this.net || !(b.humans || []).length) return [human, cpu];
+    const side = (f, team) =>
+      this.isHuman(f)
+        ? { human: true, team, auto: true, color: team ? '#e0352b' : '#3686f2', faction: f }
+        : {
+            human: false,
+            team,
+            auto: true,
+            color: team ? '#e0352b' : '#3686f2',
+            difficulty: this.galaxy.players.find(p => String(p.faction).toUpperCase() === String(f).toUpperCase())?.difficulty || this.setup.difficulty || 'medium',
+            faction: f
+          };
+    return [side(b.attacker, 0), side(b.defender, 1)];
+  }
+
+  battleSetup() {
+    const g = this.galaxy,
+      b = this.battle,
+      pl = g.planets[b.p];
+    if (b.mode === 'land') return this.landBattleSetup();
+    const units = owner => {
+      const here = g.fleets.filter(f => f.planet === b.p && !f.leg && f.owner === owner),
+        lead = aiPathfinder(
+          g,
+          owner,
+          here.flatMap(f => f.units)
+        );
+      return g.fleets.flatMap((f, fi) =>
+        here.includes(f)
+          ? f.units.map((u, ui) => {
+              const type = spaceBattleType(u),
+                company = carriedCompany(u);
+              return {
+                gid: fi + ':' + ui,
+                type: type.name,
+                ...unitNameField(u),
+                ...(company && (companySpaceForm(company) === type || ridesFlagship(company)) ? { company: company.name } : {}),
+                pathfinder: !!u.pathfinder || u === lead
+              };
+            })
+          : []
+      );
+    };
+    const myTeam = this.net && (b.humans || []).length ? 0 : b.attacker === this.me ? 0 : 1;
+    const storyPlots = this.story?.startTactical(pl, true) || [];
+    tacticalMapLoad(this.story, pl, 'space');
+    const storyMap = takeStoryMap(this, 'space');
+    const snap = snapshotGalaxy(g);
+    snap.view = this.viewSnap(pl.pos[0], pl.pos[1]);
+    return {
+      mode: 'space',
+      mapFile: storyMap || pl.type.str('Space_Tactical_Map').trim(),
+      credits: 0,
+      popCap: g.spacePopCap || 0,
+      fog: true,
+      teamFactions: [b.attacker, b.defender],
+      players: this.battlePlayers(b, myTeam),
+      campaign: {
+        planet: b.p,
+        planetType: pl.type.name,
+        campaignName: g.campaign.name,
+        galaxy: snap,
+        storyPlots,
+        autoResolve: this.autoResolveFor(b),
+        galacticPerceptions: this.galacticPerceptions(b),
+        globalValues: this.globalValues(),
+        treasury: this.tacticalTreasury(b),
+        tech: this.techLevels(),
+        blackMarket: this.blackMarketOwned(),
+        corruption: pl.currentCorruption ?? -1,
+        skirmishRules: !!this.skirmishRules,
+        spawn: pl.spawnOverrides ? { ...pl.spawnOverrides } : null,
+        upgrades: battleUpgrades(this.galaxy, pl),
+        sides: [b.attacker, b.defender],
+        planetOwner: pl.owner,
+        planetWeapons: (pl.groundStructures || [])
+          .filter(u => !u.dead && u.type.bool('Is_Special_Weapon_In_Space') && u.type.num('Special_Weapon_Index', -1) >= 0)
+          .map(u => u.type.name),
+        attacker: { team: 0, units: units(b.attacker) },
+        defender: {
+          team: 1,
+          units: units(b.defender),
+          station: pl.station && (pl.stationOwner || pl.owner) === b.defender ? pl.station.name : null,
+          orbital: pl.orbitalStructures.flatMap((s, i) => (s.owner === b.defender ? [{ gid: 'o:' + i, type: s.type.name, ...unitNameField(s) }] : []))
+        }
+      }
+    };
+  }
+
+  applyResult(r) {
+    takeBattleGlobalValues(this.story, r.globalValues);
+    for (const record of r.storyDelayed || []) this.story?.queueDelayed(record);
+    const host = this.galaxy.planets[r.planet];
+    if (host)
+      for (const u of r.upgradesBuilt || []) {
+        const list = (host.upgrades ||= []);
+        if (!list.some(x => (x.type ?? x) === u.type && x.owner === u.owner)) list.push({ type: u.type, owner: u.owner });
+      }
+    if (r.credits) this.applyTacticalCredits(r);
+    if (r.mode !== 'land') this.victory.superweaponBattle(r);
+    this.victory.tacticalDeaths(r);
+    const story = this.story,
+      context = story && this.galaxy.planets[r.planet] ? story.battleContext(this.galaxy.planets[r.planet], r.sides) : null,
+      tally = this.battleTally(r);
+    const told = (planet, dead, winnerIndex, space) => {
+      if (r.sides && planet) this.ai?.plans?.conflict?.(planet, r.sides, space, false);
+      if (!story) return;
+      try {
+        story.deaths(() => {
+          for (const [record, owner, killer] of dead) story.combatDeath(record, planet, owner, killer, false);
+        });
+        story.objectCache = null;
+        story.reasonCache.clear();
+        if (r.sides) story.battleFinished(planet, r.sides, [], winnerIndex, space, context);
+      } catch (error) {
+        console.error(error);
+        story.errors.set('Battle result', String(error.message || error));
+      }
+    };
+    if (r.mode === 'land') {
+      const g = this.galaxy,
+        pl = g.planets[r.planet],
+        old = pl?.owner,
+        alive = new Set(r.alive || []),
+        dead = [];
+      if (pl && story && r.sides) {
+        const [attacker, defender] = r.sides;
+        for (const gid of r.participants || []) {
+          const [fi, ui] = String(gid).split(':').map(Number),
+            u = g.fleets[fi]?.units[ui];
+          if (u && !alive.has(gid)) dead.push([u, attacker, defender]);
+        }
+        pl.garrison.forEach((u, i) => {
+          if (u.owner === defender && !alive.has('g:' + i)) dead.push([u, defender, attacker]);
+        });
+        pl.groundStructures.forEach((u, i) => {
+          if (u.owner === defender && !alive.has('s:' + i)) dead.push([u, defender, attacker]);
+        });
+      }
+      applyInvasionResult(this.galaxy, r);
+      if (old !== pl?.owner) {
+        this.victory.ownershipChanged();
+        story?.planetCaptured(pl, old);
+      }
+      if (pl) told(pl, dead, r.winner === 'attacker' ? 0 : 1, false);
+      this.logBattle(r, tally);
+      this.lastResult = r;
+      return;
+    }
+    const g = this.galaxy,
+      alive = new Set(r.alive),
+      pl = g.planets[r.planet];
+    if (!pl) return;
+    const lost = [];
+    if (story && r.sides)
+      g.fleets.forEach((f, fi) => {
+        if (f.planet === r.planet && !f.leg && this.inBattle(f, r))
+          f.units.forEach((u, ui) => {
+            if (!alive.has(fi + ':' + ui)) lost.push([u, f.owner, r.sides.find(o => o !== f.owner) ?? r.sides[1]]);
+          });
+      });
+    g.fleets.forEach((f, fi) => {
+      if (f.planet === r.planet && !f.leg) f.units = f.units.filter((u, ui) => alive.has(fi + ':' + ui) || !this.inBattle(f, r));
+    });
+    g.fleets = g.fleets.filter(f => f.units.length);
+    if ((r.victoryType === 11 || r.victoryType === 12) && r.sides)
+      this.battles.retreat(r.planet, r.winner === 'attacker' ? r.sides[1] : r.sides[0]);
+    const stationOwner = pl.stationOwner || pl.owner,
+      killer = r.sides?.find(o => o !== stationOwner) ?? null,
+      // only the station that was actually in the battle (the defender's) can be lost
+      fought =
+        !!pl.station && (!r.sides || stationOwner === r.sides[1]) && (r.stationFought === undefined || pl.station.name === r.stationFought);
+    let next = pl.station,
+      level = pl.spaceLevel || 0;
+    if (fought && (!r.station || r.stationLevel <= 0)) next = null;
+    else if (fought && r.stationLevel !== undefined && r.stationLevel < level) {
+      const seen = new Set();
+      level = r.stationLevel;
+      while (next.num('Base_Level', 0) > level && !seen.has(next)) {
+        seen.add(next);
+        const prev = db.type(next.str('Prev_Level_Base').trim());
+        if (!prev) break;
+        next = prev;
+      }
+    }
+    if (next !== pl.station) {
+      story?.stationChanged(pl, pl.station, next, killer);
+      pl.station = next;
+    }
+    const baseLost = fought && !next;
+    if (fought) pl.spaceLevel = next ? level : 0;
+    if (baseLost) pl.stationOwner = null;
+    // orbital structures go down with the starbase, as in autoresolve
+    const orbitalIds = new Set(r.orbitalFought || []),
+      wrecked = pl.orbitalStructures.filter((u, i) => baseLost || (orbitalIds.has('o:' + i) && !alive.has('o:' + i)));
+    pl.orbitalStructures = pl.orbitalStructures.filter(u => !wrecked.includes(u));
+    for (const u of wrecked) lost.push([u, u.owner, r.sides?.find(o => o !== u.owner) ?? killer]);
+    if (r.planetDestroyed) destroyPlanet(this, pl, false);
+    told(pl, lost, r.winner === 'attacker' ? 0 : 1, true);
+    for (const u of wrecked) u.dead = true;
+    this.logBattle(r, tally);
+    this.lastResult = r;
+  }
+
+  // Losses on each side of a fought battle, counted before the result is applied, from the side of the local
+  // player (or the attacker when they only watched). A landing on a planet nobody defends is no battle.
+  battleTally(r) {
+    const g = this.galaxy,
+      pl = g.planets[r.planet];
+    if (!pl || !r.sides || !r.winner) return null;
+    const up = s => String(s ?? '').toUpperCase(),
+      local = this.localFaction ?? this.me,
+      side = r.sides.some(s => up(s) === up(local)) ? local : r.sides[0],
+      alive = new Set(r.alive || []),
+      tally = { side, mine: 0, theirs: 0, defenders: 0 };
+    const count = (owner, gid) => {
+      if (alive.has(gid)) return;
+      if (up(owner) === up(side)) tally.mine++;
+      else tally.theirs++;
+    };
+    if (r.mode === 'land') {
+      for (const gid of r.participants || []) {
+        const [fi, ui] = String(gid).split(':').map(Number);
+        if (g.fleets[fi]?.units[ui]) count(g.fleets[fi].owner, gid);
+      }
+      const defender = up(r.sides[1]);
+      pl.garrison.forEach((u, i) => up(u.owner) === defender && (tally.defenders++, count(u.owner, 'g:' + i)));
+      pl.groundStructures.forEach((u, i) => up(u.owner) === defender && (tally.defenders++, count(u.owner, 's:' + i)));
+    } else {
+      g.fleets.forEach((f, fi) => {
+        if (f.planet === r.planet && !f.leg && this.inBattle(f, r)) f.units.forEach((u, ui) => count(f.owner, fi + ':' + ui));
+      });
+      tally.defenders = 1;
+    }
+    const winner = r.winner === 'attacker' ? r.sides[0] : r.sides[1];
+    tally.won = up(winner) === up(side) || relation(winner, side) === 0;
+    return tally;
+  }
+
+  // a fought battle goes into recent events with the same line an auto-resolved one gets
+  logBattle(r, t) {
+    const pl = this.galaxy.planets[r.planet];
+    if (!t || !pl || !t.defenders) return;
+    const name = db.t(pl.type.str('Text_ID')) || pl.name;
+    this.galacticLog?.locate(r.planet, battleLine(t.side, t.won, r.mode !== 'land', name, t.mine, t.theirs), 'battle');
+  }
+  inBattle(f, r) {
+    return r.sides ? r.sides.includes(f.owner) : true;
+  }
+
+  async embark(p, options = {}) {
+    if (this.busy) return false;
+    const fleet = embarkGround(this.galaxy, p, this.me, options);
+    if (!fleet) return false;
+    if (!this.fleetViews.has(fleet)) await this.fleetView(fleet);
+    return true;
+  }
+
+  raidLanding(units, p) {
+    const fleet = this.galaxy.fleets.find(f => f.planet === p && !f.leg && f.units.some(u => units.includes(u)));
+    if (
+      !fleet ||
+      !(this.isHuman(fleet.owner)
+        ? this.asFaction(fleet.owner, () => this.land(fleet, p, { records: units, raid: true }))
+        : this.computerRaid(fleet, units, p))
+    )
+      for (const u of units) delete u.raiding;
+  }
+
+  computerRaid(fleet, units, p) {
+    const g = this.galaxy,
+      pl = g.planets[p],
+      owner = fleet.owner,
+      former = pl.owner;
+    if (this.over || !canLand(g, fleet, p, { raid: true })) return false;
+    if (former === owner) return landFriendly(g, fleet, p, { records: units, raid: true });
+    if (!pl.garrison.length && !pl.groundStructures.length) {
+      const ids = invasionForces(g, p, owner)
+        .filter(({ gid }) => {
+          const [fi, ui] = gid.split(':').map(Number);
+          return units.includes(g.fleets[fi].units[ui]);
+        })
+        .map(u => u.gid);
+      this.story?.captureBaseCleanup(pl, owner);
+      applyInvasionResult(g, { mode: 'land', planet: p, sides: [owner, former], participants: ids, alive: ids, winner: 'attacker' });
+      this.ai?.invalidate();
+      this.story?.planetCaptured(pl, former);
+      this.galacticBattleChanged();
+      return true;
+    }
+    if (this.isHuman(former)) return !this.busy && !!this.battles.engage(p, owner, former, 'land', { records: units, raid: true });
+    return !!this.battles.invade(p, owner, former, units);
+  }
+
+  land(fleet, p, { records = null, raid = false } = {}) {
+    const chosen = records ? fleet.units.filter(u => records.includes(u)) : fleet.units;
+    if (this.busy || fleet.owner !== this.me || !canLand(this.galaxy, fleet, p, { raid })) return false;
+    const pl = this.galaxy.planets[p],
+      troops = invasionForces(this.galaxy, p, fleet.owner).filter(({ gid }) => {
+        const [fi, ui] = gid.split(':').map(Number);
+        return chosen.includes(this.galaxy.fleets[fi].units[ui]);
+      });
+    if (!troops.length) return false;
+    if (pl.owner !== fleet.owner && this.story?.invasionBounced?.(pl)) return false;
+    if (pl.owner !== fleet.owner) {
+      if (!pl.garrison.length && !pl.groundStructures.length) {
+        const ids = troops.map(u => u.gid);
+        if (this.net) {
+          const former = pl.owner;
+          this.story?.captureBaseCleanup(pl, fleet.owner);
+          this.applyResult({ mode: 'land', planet: p, sides: [fleet.owner, former], participants: ids, alive: ids, winner: 'attacker' });
+          this.galacticBattleChanged();
+          this.ai?.invalidate();
+          this.syncFleetViews();
+          return true;
+        }
+        const snap = snapshotGalaxy(this.galaxy);
+        snap.view = this.viewSnap(pl.pos[0], pl.pos[1]);
+        stageStart({
+          mode: 'galactic',
+          players: [],
+          teamFactions: [],
+          campaign: this.galaxy.campaign.name,
+          restore: snap,
+          result: { mode: 'land', planet: p, sides: [fleet.owner, pl.owner], participants: ids, alive: ids, winner: 'attacker' }
+        });
+      } else {
+        if (!pl.type.str('Land_Tactical_Map').trim()) return false;
+        this.battles.engage(p, fleet.owner, pl.owner, 'land', { invasionIds: troops.map(u => u.gid), raid });
+      }
+      return true;
+    }
+    const changed = landFriendly(this.galaxy, fleet, p, { records: chosen, raid });
+    const live = new Set(this.galaxy.fleets);
+    for (const [f, v] of this.fleetViews)
+      if (!live.has(f)) {
+        this.scene.remove(v.inst.root);
+        this.fleetViews.delete(f);
+      }
+    return changed;
+  }
+
+  landBattleSetup() {
+    const g = this.galaxy,
+      b = this.battle,
+      pl = g.planets[b.p],
+      myTeam = this.net && (b.humans || []).length ? 0 : b.attacker === this.me ? 0 : 1;
+    const storyPlots = this.story?.startTactical(pl, false) || [];
+    tacticalMapLoad(this.story, pl, 'land');
+    const storyMap = takeStoryMap(this, 'land');
+    const snap = snapshotGalaxy(g);
+    snap.view = this.viewSnap(pl.pos[0], pl.pos[1]);
+    return {
+      mode: 'land',
+      mapFile: storyMap || pl.type.str('Land_Tactical_Map').trim(),
+      credits: 0,
+      popCap: g.landPopCap || 0,
+      fog: true,
+      teamFactions: [b.attacker, b.defender],
+      players: this.battlePlayers(b, myTeam),
+      campaign: {
+        planet: b.p,
+        planetType: pl.type.name,
+        campaignName: g.campaign.name,
+        galaxy: snap,
+        storyPlots,
+        galacticPerceptions: this.galacticPerceptions(b),
+        globalValues: this.globalValues(),
+        treasury: this.tacticalTreasury(b),
+        orbitOwners: [...new Set(g.fleets.filter(f => f.planet === b.p && !f.leg && f.units.length).map(f => f.owner))],
+        bombingRun: orbitBombingRun(g, b.p, b.attacker),
+        sides: [b.attacker, b.defender],
+        autoResolve: this.autoResolveFor(b),
+        tech: this.techLevels(),
+        blackMarket: this.blackMarketOwned(),
+        corruption: pl.currentCorruption ?? -1,
+        skirmishRules: !!this.skirmishRules,
+        spawn: pl.spawnOverrides ? { ...pl.spawnOverrides } : null,
+        upgrades: battleUpgrades(this.galaxy, pl),
+        attacker: {
+          side: myTeam === 0 ? 0 : 1,
+          raid: !!b.raid,
+          units: invasionForces(g, b.p, b.attacker).flatMap(u => {
+            const record = this.battles.landRecords([u.gid])[0];
+            if (b.records ? !b.records.includes(record) : b.invasionIds && !b.invasionIds.includes(u.gid)) return [];
+            return [b.leads?.includes(record) ? { ...u, lead: true } : u];
+          })
+        },
+        defender: {
+          side: myTeam === 0 ? 1 : 0,
+          units: pl.garrison.flatMap((u, i) =>
+            u.owner === b.defender ? [{ gid: 'g:' + i, type: u.type.name, markerId: u.markerId ?? -1, ...unitNameField(u) }] : []
+          ),
+          tacticalStructures: (pl.tacticalStructures || []).map(u => ({
+            type: u.type.name,
+            owner: u.owner,
+            position: u.position.slice()
+          })),
+          tech: g.players.find(p => p.faction === b.defender)?.tech || 0,
+          structures: pl.groundStructures.flatMap((u, i) =>
+            u.owner === b.defender ? [{ gid: 's:' + i, type: u.type.name, markerId: u.markerId ?? -1, ...unitNameField(u) }] : []
+          )
+        }
+      }
+    };
+  }
+
+  moveFleet(f, to, slot = null, path = null) {
+    if (this.busy) return false;
+    for (const u of f.units) delete u.pendingAbility;
+    delete f.raid;
+    if (
+      !orderMove(this.galaxy, f, to, null, slot, {
+        human: f.owner === this.me,
+        path,
+        denied: () => {
+          if (f.owner === this.me) this.audio?.play?.('GUI_Bad_Sound');
+        }
+      })
+    )
+      return false;
+    // In lockstep every machine runs this for the ordering player, so the story hears it on all of them alike.
+    const acting = this.actingPid !== undefined ? this.setup.players?.[this.actingPid] : null;
+    if (acting) {
+      if (String(acting.faction).toUpperCase() === String(f.owner).toUpperCase())
+        this.asStorySide(this.actingPid, () => this.story?.generic('start_hyperspace'));
+    } else if (!this.setup.net && f.owner === this.me) this.story?.generic('start_hyperspace');
+    return true;
+  }
+
+  toggleZoom() {
+    if (this.selected < 0 || this.battle || this.view.dir) return;
+    if (this.view.zoom === 0) this.zoomIn(this.selected);
+    else this.zoomOut();
+  }
+
+  viewSnap(x, y) {
+    const snap = { x, y, yaw: +(this.view.yaw || 0).toFixed(4), pull: Math.round(this.view.pullTo ?? this.view.pull ?? this.cam.pull) };
+    if (this.view.pitch !== undefined) snap.pitch = +this.view.pitch.toFixed(2);
+    return snap;
+  }
+
+  zoomMap(steps) {
+    const v = this.view,
+      base = this.cam.pull,
+      lo = base * 0.4,
+      hi = base * 2.5;
+    const to = Math.min(hi, Math.max(lo, (v.pullTo ?? base) * Math.pow(1.15, steps)));
+    if (to === v.pullTo) return false;
+    v.pullTo = to;
+    return true;
+  }
+
+  planeAt(sx, sy, out = new THREE.Vector3()) {
+    const ray = (this.planeRay ||= new THREE.Raycaster());
+    ray.setFromCamera(new THREE.Vector2((sx / innerWidth) * 2 - 1, -(sy / innerHeight) * 2 + 1), this.camera);
+    const plane = (this.plane ||= new THREE.Plane(new THREE.Vector3(0, 0, 1), 0));
+    plane.constant = -(this.view.z ?? this.cam.plane);
+    return ray.ray.intersectPlane(plane, out);
+  }
+
+  anchorZoom(sx, sy) {
+    const at = this.planeAt(sx, sy);
+    this.view.anchor = at ? { sx, sy, x: at.x, y: at.y } : null;
+  }
+
+  dragPan(dx, dy) {
+    if (!dx && !dy) return;
+    const k = (1000 * this.cam.dragFactor * (this.view.pull ?? this.cam.pull)) / this.cam.pull;
+    const sx = (dx / innerWidth) * k,
+      sy = (dy / innerHeight) * k,
+      c = Math.cos(this.view.yaw || 0),
+      s = Math.sin(this.view.yaw || 0);
+    this.panBy(-(sx * c + sy * s), sy * c - sx * s);
+  }
+
+  // Turns the galaxy camera with a sideways drag and tilts it with an up and down one.
+  orbitBy(dx, dy) {
+    if (this.controlsLocked || this.scriptUI?.modal || this.menus?.open || this.planetInfo.open || this.battle) return;
+    const v = this.view;
+    v.yaw = ((v.yaw || 0) - dx * 0.005) % (Math.PI * 2);
+    v.pitch = Math.min(-5, Math.max(-89, (v.pitch ?? this.cam.pitch) - (dy * 0.005) / DEG));
+  }
+
+  touchView(dx, dy, turn) {
+    if (this.controlsLocked || this.scrollLocked || this.scriptUI?.modal || this.menus?.open || this.planetInfo.open || this.battle) return;
+    if (this.panFree()) this.dragPan(dx, dy);
+    if (turn) this.view.yaw = ((this.view.yaw || 0) + turn) % (Math.PI * 2);
+  }
+
+  get touchZoomStep() {
+    return 0.4;
+  }
+
+  panFree() {
+    const v = this.view;
+    return v.dir < 0 || (v.zoom === 0 && v.dir === 0);
+  }
+
+  panBy(dx, dy) {
+    const v = this.view,
+      x = v.x,
+      y = v.y;
+    v.x += dx;
+    v.y += dy;
+    this.clampPan();
+    if (v.anchor) {
+      v.anchor.x += v.x - x;
+      v.anchor.y += v.y - y;
+    }
+  }
+
+  clampPan() {
+    const v = this.view,
+      b = this.bounds;
+    v.x = Math.min(b.x1, Math.max(b.x0, v.x));
+    v.y = Math.min(b.y1, Math.max(b.y0, v.y));
+  }
+
+  zoomIn(i) {
+    const v = this.view;
+    if (v.zoom > 0 && v.planet === i) {
+      if (v.dir < 0) v.dir = 1;
+      return;
+    }
+    if (v.zoom > 0 && v.planet !== i) {
+      v.planet = i;
+      v.zoom = Math.min(v.zoom, 0.999);
+      v.dir = 1;
+      this.select(i);
+      return;
+    }
+    v.planet = i;
+    v.dir = 1;
+    this.select(i);
+    if (this.net) this.order({ c: 'zoom', p: i, out: false });
+    else this.story?.signal('STORY_ZOOM_INTO_PLANET', this.galaxy.planets[i]?.type.name);
+    this.radar?.animate('move');
+    this.audio && this.audio.play && this.audio.play('GUI_Zoom');
+  }
+
+  openPlanetInfo() {
+    return this.planetInfo.show(this.galaxy.planets[this.selected]);
+  }
+
+  async openBlackMarket(request) {
+    if (this.marketPanel?.open) return false;
+    if (!this.marketPanel) {
+      this.marketLoading ||= loadMarketAssets().then(data => (data ? new MarketPanel(this, data) : null));
+      this.marketPanel = await this.marketLoading;
+    }
+    return !!this.marketPanel && this.marketPanel.show(request);
+  }
+
+  async openCorruptionDialog(request) {
+    if (this.corruptionPanel?.open) return false;
+    if (!this.corruptionPanel) {
+      this.corruptionLoading ||= loadCorruptionAssets().then(data => (data ? new CorruptionPanel(this, data) : null));
+      this.corruptionPanel = await this.corruptionLoading;
+    }
+    return !!this.corruptionPanel && this.corruptionPanel.show(request);
+  }
+  panelOrder(kind, actor, planet, data = {}) {
+    const record = actor?.record || actor;
+    this.order({ c: 'panel', kind, rec: recordRef(this.galaxy, record), p: planet.index, ...data });
+    return true;
+  }
+  executeCorruptionChoice(actor, planet, choice) {
+    if (this.net) return this.panelOrder('corruption', actor, planet, { slot: choice.slot });
+    return executeCorruption(this, actor, planet, choice);
+  }
+
+  async openSliceDialog(request) {
+    if (this.slicePanel?.open) return false;
+    if (!this.slicePanel) {
+      this.sliceLoading ||= loadSliceAssets().then(data => (data ? new SlicePanel(this, data) : null));
+      this.slicePanel = await this.sliceLoading;
+    }
+    return !!this.slicePanel && this.slicePanel.show(request);
+  }
+  executeSliceChoice(actor, planet, row, only, respawn) {
+    if (this.net)
+      return this.panelOrder('slice', actor, planet, { type: row.type.name, cost: row.cost, chance: row.chance ?? null, only: !!only, respawn });
+    return executeSlice(this, actor, planet, row, only, respawn);
+  }
+
+  async openHackDialog(request) {
+    if (this.hackPanel?.open) return false;
+    if (!this.hackPanel) {
+      this.hackLoading ||= loadHackAssets().then(data => (data ? new HackPanel(this, data) : null));
+      this.hackPanel = await this.hackLoading;
+    }
+    return !!this.hackPanel && this.hackPanel.show(request);
+  }
+  executeHackChoice(actor, planet) {
+    if (this.net) return this.panelOrder('hack', actor, planet);
+    return executeHack(this, actor, planet);
+  }
+
+  async openSabotageMenu(request) {
+    if (this.sabotagePanel?.open) return false;
+    if (!this.sabotagePanel) {
+      this.sabotageLoading ||= loadSabotageAssets().then(data => (data ? new SabotagePanel(this, data) : null));
+      this.sabotagePanel = await this.sabotageLoading;
+    }
+    return !!this.sabotagePanel && this.sabotagePanel.show(request);
+  }
+  executeSabotageChoice(actor, planet, ability, row) {
+    if (this.net) return this.panelOrder('sabotage', actor, planet, { s: recordRef(this.galaxy, row.structure), price: row.price });
+    return sabotageStructure(this, actor, planet, row.structure, row.price);
+  }
+  executeMarketChoice(actor, planet, row, respawn) {
+    if (this.net) return this.panelOrder('market', actor, planet, { item: row.item.name, price: row.price, respawn });
+    this.story?.signal('STORY_BUY_BLACK_MARKET', row.item.name);
+    return completePurchase(this, actor, planet, row, respawn);
+  }
+
+  async openBaseLayout() {
+    const i = this.view.planet;
+    if (i < 0 || this.view.zoom < 1 || this.battle || this.baseLayout?.open) return false;
+    if (
+      [this.marketPanel, this.sabotagePanel, this.slicePanel, this.hackPanel, this.corruptionPanel].some(panel => panel?.open) ||
+      this.neutralizePopup?.opened
+    )
+      return false;
+    if (!this.baseLayout) {
+      this.baseLayoutLoading ||= loadBaseLayoutAssets().then(data => (data ? new BaseLayout(this, data) : null));
+      this.baseLayout = await this.baseLayoutLoading;
+    }
+    return (
+      !!this.baseLayout && this.view.planet === i && this.view.zoom === 1 && !this.battle && this.baseLayout.show(this.galaxy.planets[i])
+    );
+  }
+
+  zoomOut() {
+    if (this.baseLayout?.open) {
+      this.baseLayout.close();
+      return;
+    }
+    const v = this.view;
+    if (v.zoom === 0 && v.dir === 0) return;
+    if (v.planet >= 0) {
+      if (this.net) this.order({ c: 'zoom', p: v.planet, out: true });
+      else this.story?.signal('STORY_ZOOM_OUT_PLANET', this.galaxy.planets[v.planet]?.type.name);
+    }
+    v.dir = -1;
+    this.radar?.animate('attack');
+    this.audio && this.audio.play && this.audio.play('GUI_Zoom');
+  }
+
+  fit() {
+    const w = innerWidth,
+      h = innerHeight;
+    this.renderer.setPixelRatio(pixelRatio());
+    this.renderer.setSize(w, h);
+    this.camera.aspect = w / h;
+    this.camera.fov = (2 * Math.atan(Math.tan(Math.atan(0.5) / 2) / this.camera.aspect)) / DEG;
+    this.camera.updateProjectionMatrix();
+    const r = Math.min(devicePixelRatio, 2);
+    this.names.width = w * r;
+    this.names.height = h * r;
+    this.warmNameFonts();
+    this.names.style.width = w + 'px';
+    this.names.style.height = h + 'px';
+    this.overview?.resize();
+    this.baseLayout?.resize();
+    this.marketPanel?.resize();
+    this.corruptionPanel?.resize();
+    this.slicePanel?.resize();
+    this.hackPanel?.resize();
+    this.sabotagePanel?.resize();
+    this.scriptUI?.resize();
+    this.pendingBattle?.resize();
+    this.screenText?.resize();
+    this.movies?.resize();
+  }
+
+  placeCamera() {
+    const v = this.view,
+      cm = this.cam,
+      g = this.galaxy;
+    const k = smooth(v.zoom),
+      p = g.planets[v.planet];
+    let tx = v.x,
+      ty = v.y,
+      tz = v.z ?? cm.plane,
+      pull = v.pull ?? cm.pull,
+      pitch = v.pitch ?? cm.pitch;
+    if (p && k > 0) {
+      const r = p.type.num('Scale_Factor', 1) * PLANET_RADIUS,
+        o = cm.zoomOffset;
+      const oc = Math.cos(v.yaw || 0),
+        os = Math.sin(v.yaw || 0),
+        ox = o[0] * oc - o[1] * os,
+        oy = o[0] * os + o[1] * oc;
+      tx += (p.pos[0] + ox * r - tx) * k;
+      ty += (p.pos[1] + oy * r - ty) * k;
+      tz += (p.pos[2] + o[2] * r - tz) * k;
+      pull += (r * cm.zoomPull - pull) * k;
+      pitch += (cm.zoomPitch - pitch) * k;
+    }
+    if (this.battle) {
+      const b = this.battle,
+        q = smooth(Math.min(1, b.t / b.zoom)),
+        P = g.planets[b.p].pos;
+      tx += (P[0] - tx) * q;
+      ty += (P[1] - ty) * q;
+      tz += (P[2] - tz) * q;
+      pull += (175 - pull) * q;
+      pitch += (-7.5 - pitch) * q;
+    }
+    const a = -pitch * DEG,
+      yc = Math.cos(v.yaw || 0),
+      ys = Math.sin(v.yaw || 0),
+      back = Math.cos(a) * pull;
+    this.camera.position.set(tx + ys * back, ty - yc * back, tz + Math.sin(a) * pull);
+    this.camera.lookAt(tx, ty, tz);
+    const light = galacticLight(cm.lightOut, cm.lightIn, cm.light, v.zoom);
+    const d = light.direction,
+      lc = Math.cos(v.yaw || 0),
+      ls = Math.sin(v.yaw || 0);
+    lighting.sunDir.value.set(d[0] * lc - d[1] * ls, d[0] * ls + d[1] * lc, d[2]);
+    lighting.sunColor.value.setRGB(light.intensity, light.intensity, light.intensity);
+    lighting.sunSpecular.value.setRGB(2 * light.intensity, 2 * light.intensity, 2 * light.intensity);
+    for (const key of ['sunDir', 'sunColor', 'sunSpecular']) planetLighting[key].value.copy(lighting[key].value);
+    return k;
+  }
+
+  get scroll() {
+    return (this._scroll ||= { x: 0, y: 0 });
+  }
+
+  frame(now) {
+    if (this.modeSuspended) return;
+    requestAnimationFrame(this.frame);
+    if (this.capped(now)) return;
+    const elapsed = Math.max(0, (now - this.last) / 1000),
+      real = Math.min(0.1, elapsed);
+    if (this.bench) this.bench.tick(now - this.last, now);
+    this.last = now;
+    this.storyMovie?.update(elapsed, !!this.menus?.open);
+    if (this.over) return;
+    this.screenText?.update(elapsed);
+    this.audio?.speech?.update();
+    this.movies?.update(elapsed);
+    this.updateStoryButton();
+    if (this.net && !this.battle) this.watchHolds(now);
+    if (this.tutorialFx || this.dualFlash) {
+      stepDualFlash(this, real);
+      this.tutorialFx?.update(real);
+    }
+    const v = this.view,
+      k = this.keys;
+    if (v.dir) {
+      v.zoom = Math.max(0, Math.min(1, v.zoom + (v.dir * real) / this.cam.zoomTime));
+      if (v.zoom === 0 || v.zoom === 1) {
+        if (v.zoom === 0) v.planet = -1;
+        v.dir = 0;
+      }
+    }
+    if (
+      this.panFree() &&
+      !this.controlsLocked &&
+      !this.scrollLocked &&
+      !this.scriptUI?.modal &&
+      !this.menus?.open &&
+      !this.planetInfo.open &&
+      !this.neutralizePopup?.opened &&
+      !this.storyDialog?.opened &&
+      !this.galacticLog?.opened
+    ) {
+      const c = db.constants,
+        region = c.num('Strategic_Edge_Scroll_Region', 2),
+        m = this.mouse,
+        speed = scrollRate('Strategic').speed,
+        side = (key, depth) => (held(k, key) || (m.in && edge && depth > 0) ? speed : 0),
+        dt = Math.min(1, elapsed),
+        edge = edgePan();
+      const r = side('SCROLL_RIGHT', m.x - (innerWidth - region - 1)) - side('SCROLL_LEFT', region - m.x),
+        f = (side('SCROLL_UP', region - m.y) - side('SCROLL_DOWN', m.y - (innerHeight - region - 1))) * 1.2;
+      scrollVelocity(this.scroll, r * dt, f * dt, c.num('Scroll_Acceleration_Factor', 0.08), c.num('Scroll_Deceleration_Factor', 1.5));
+    } else scrollVelocity(this.scroll, 0, 0, 0, db.constants.num('Scroll_Deceleration_Factor', 1.5));
+    {
+      const c = Math.cos(v.yaw || 0),
+        s = Math.sin(v.yaw || 0),
+        { x, y } = this.scroll;
+      if ((x || y) && this.panFree() && !this.scrollLocked) this.panBy(x * c - y * s, x * s + y * c);
+    }
+    if (!this.controlsLocked && !this.scriptUI?.modal && !this.menus?.open && !this.planetInfo.open && !this.battle) {
+      const t = (held(k, 'ROTATE_RIGHT') ? 1 : 0) - (held(k, 'ROTATE_LEFT') ? 1 : 0);
+      if (t) v.yaw = ((v.yaw || 0) + t * 1.2 * real) % (Math.PI * 2);
+      const p = (held(k, 'TILT_DOWN') ? 1 : 0) - (held(k, 'TILT_UP') ? 1 : 0);
+      if (p) v.pitch = Math.min(-5, Math.max(-89, (v.pitch ?? this.cam.pitch) - (p * 0.9 * real) / DEG));
+    }
+    if (v.pullTo !== undefined && v.pull !== v.pullTo) {
+      v.pull += (v.pullTo - v.pull) * Math.min(1, real * 10);
+      if (Math.abs(v.pullTo - v.pull) < 0.5) v.pull = v.pullTo;
+    }
+    let zoom = this.placeCamera();
+    const A = v.anchor;
+    if (A) {
+      const at = v.zoom === 0 && v.dir === 0 ? this.planeAt(A.sx, A.sy, (this.anchorHit ||= new THREE.Vector3())) : null;
+      if (at) {
+        v.x += A.x - at.x;
+        v.y += A.y - at.y;
+        this.clampPan();
+        zoom = this.placeCamera();
+      }
+      if (!at || v.pull === v.pullTo) v.anchor = null;
+    }
+    if (this.pendingLinkedTactical && !this.battle?.linked && !this.setup.net) {
+      const request = this.pendingLinkedTactical;
+      if (request.pending) {
+        if (!this.pendingBattle) {
+          this.startBattle(request.planet, request.attacker, request.defender, request.mode);
+          this.battle.linked = request;
+        } else if (!request.presented) {
+          const shown = this.pendingBattle.request;
+          // the arrival that fired the story event usually raised the ordinary battle prompt there first: the story
+          // battle takes that prompt over, so Begin opens the story map instead of an ordinary battle
+          const sameConflict = shown && !shown.linked && shown.p === request.planet && shown.mode === request.mode;
+          if (!this.pendingBattle.busy || sameConflict) {
+            request.presented = true;
+            this.pendingBattle
+              .show({ p: request.planet, attacker: request.attacker, defender: request.defender, mode: request.mode, options: {}, linked: request })
+              .catch(error => console.error(error));
+          }
+        }
+      } else {
+        launchLinkedMission(this, request).catch(error => {
+          this.story.errors.set('LINK_TACTICAL', error.message);
+          console.error(error);
+        });
+        return;
+      }
+    }
+    if (this.battle && !this.net && this.advanceBattle(real)) return;
+    if (this.net) this.net.pump();
+    else if (!this.over) {
+      this.story?.update(this.paused || this.storyMovie?.pausesMode ? 0 : real * this.rate, false, real);
+      storyMoviesDone(this.story);
+      this.pendingBattle?.tick?.();
+    }
+    planetClock.value = (planetClock.value + real) % 28800;
+    if (this.pendingLinkedTactical && !this.battle?.linked) return;
+    this.cullPlanets();
+    const running = !this.paused && !this.over && !this.storyMovie?.pausesMode;
+    if (running || (this.paused && !this.over && db.constants.bool('Animate_During_Galactic_Mode_Pause', false)))
+      for (const a of this.idlers) {
+        const t = running ? real * this.rate : real;
+        if (a.inst.root.userData.culled && !a.onFrame) a.advance(t);
+        else a.step(t);
+      }
+    if (running) {
+      if (!this.battle && !this.net) {
+        this.simulate(real * this.rate);
+        if (this.over) return;
+      }
+    }
+    if (this.battleFlash !== undefined && !this.battle) this.endBattleFlash();
+    this.stepPlanetFlashes(real);
+    this.present(real, elapsed, zoom);
+  }
+
+  // The galaxy map draws at most frameCap() times a second: a fast screen asks for a frame up to 144+ times a second,
+  // and each one redraws every planet. A skipped frame does nothing, so the next one catches up the time it missed.
+  capped(now) {
+    return (this.frameGate ||= new FrameGate(frameCap)).skip(now);
+  }
+
+  planetTextures(n) {
+    const out = new Set();
+    this.planetViews[n]?.inst?.root.traverse(o => {
+      if (!o.isMesh) return;
+      for (const m of Array.isArray(o.material) ? o.material : [o.material])
+        for (const u of Object.values(m.uniforms || {})) if (u?.value?.isTexture && u.value.userData.ready) out.add(u.value);
+    });
+    return out;
+  }
+
+  // Send every planet's textures to the GPU once they are in, so their pictures leave the page's memory. A planet off
+  // screen (or a view of it not shown yet) is never drawn, and would otherwise hold its file data all game.
+  async uploadPlanetTextures() {
+    const all = new Set();
+    for (let i = 0; i < this.planetViews.length; i++) for (const t of this.planetTextures(i)) all.add(t);
+    await Promise.all([...all].map(t => Promise.resolve(t.userData.ready).catch(() => null)));
+    // A copy made after its cached texture let its pictures go reads the file again (see FileTexture.copy).
+    await Promise.all([...all].map(t => Promise.resolve(t.userData.pictures).catch(() => null)));
+    if (this.over || !this.renderer?.initTexture) return;
+    for (const t of all) if (!t.userData.missing && (t.mipmaps?.[0]?.data || t.image?.data)) this.renderer.initTexture(t);
+  }
+
+  // The galaxy map loads planet textures at most PLANET_TEXTURE_CAP texels: zoomed out, a planet is a few hundred
+  // pixels across. The planet zoomed into gets its whole textures, and keeps them until another planet is zoomed into.
+  planetDetail(i) {
+    if (this.fullPlanet === i) return;
+    const textures = n => new Set([...this.planetTextures(n)].filter(t => 'cap' in t.userData));
+    const now = textures(i);
+    if (this.fullPlanet !== undefined) for (const t of textures(this.fullPlanet)) if (!now.has(t)) capTexture(t, PLANET_TEXTURE_CAP);
+    for (const t of now) capTexture(t, 0);
+    this.fullPlanet = i;
+  }
+
+  // The radar ping a battle starts has no timeout, so turn it off once the battle is over, however it ended
+  // (tactical, multiplayer or linked). A new battle choice at the same planet keeps its own ping.
+  endBattleFlash() {
+    const p = this.battleFlash;
+    delete this.battleFlash;
+    if (this.pendingBattle?.request?.p !== p) this.radar?.flash(p, false);
+  }
+
+  cullPlanets() {
+    const cam = this.camera,
+      frustum = (this.cullFrustum ||= new THREE.Frustum());
+    cam.updateMatrixWorld();
+    frustum.setFromProjectionMatrix((this.cullMatrix ||= new THREE.Matrix4()).multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse));
+    for (const o of this.scene.children) {
+      const d = o.userData;
+      if (!d.cull) continue;
+      if (!d.cullSphere || d.cullChildren !== o.children.length || !d.cullAt?.equals(o.position)) {
+        o.updateMatrixWorld(true);
+        d.cullSphere = new THREE.Box3().setFromObject(o).getBoundingSphere(new THREE.Sphere());
+        d.cullSphere.radius *= 1.5;
+        d.cullChildren = o.children.length;
+        d.cullAt = o.position.clone();
+      }
+      d.culled = d.cullSphere.radius > 0 && !frustum.intersectsSphere(d.cullSphere);
+    }
+  }
+
+  updateSceneMatrices() {
+    const s = this.scene;
+    if (s.matrixAutoUpdate) s.updateMatrix();
+    s.matrixWorld.copy(s.matrix);
+    for (const o of s.children) if (!o.userData.culled) o.updateMatrixWorld(true);
+  }
+
+  planetFlash(p, on) {
+    const fade = this.planetViews[p]?.inst?.fade;
+    this.planetFlashes ||= new Map();
+    if (on) {
+      if (!this.planetFlashes.has(p)) this.planetFlashes.set(p, { phase: 0 });
+    } else {
+      this.planetFlashes.delete(p);
+      fade?.tint.set(1, 1, 1);
+    }
+  }
+
+  stepPlanetFlashes(real) {
+    if (!this.planetFlashes?.size) return;
+    const C = db.constants,
+      speed = C.num('GUI_Cycle_Speed', 5),
+      darken = C.num('GUI_Darken_Level', 0.5),
+      color = [6, 0, 0];
+    for (const [p, f] of this.planetFlashes) {
+      const fade = this.planetViews[p]?.inst?.fade;
+      f.phase += real * speed;
+      const level = darken * (1 + Math.sin(f.phase));
+      fade?.tint.set(1 + color[0] * level, 1 + color[1] * level, 1 + color[2] * level);
+    }
+  }
+
+  advanceBattle(real) {
+    const b = this.battle;
+    if (b) this.countdownBox?.remove();
+    if (!b || !this.fadeEl) return false;
+    b.t += real;
+    this.fadeEl.style.opacity = Math.max(0, Math.min(1, (b.t - b.zoom) / b.fade));
+    if (b.t >= b.zoom + b.fade && !b.gone) {
+      if (!b.linked && !this.mpBattles && !this.storySavedForBattle(b, real)) return false;
+      b.gone = true;
+      if (b.linked) {
+        launchLinkedMission(this, b.linked).catch(error => {
+          this.story.errors.set('LINK_TACTICAL', error.message);
+          console.error(error);
+        });
+        return true;
+      }
+      if (this.mpBattles) {
+        this.mpBattles.launch(b);
+        return !!b.frame;
+      }
+      this.galaxy.storyLuaReady = b.storySave;
+      try {
+        stageStart(this.battleSetup());
+      } finally {
+        this.galaxy.storyLuaReady = null;
+        b.storySave = null;
+      }
+    }
+    return false;
+  }
+
+  // The galaxy comes back from a battle out of its snapshot, and story scripts that could not be saved stay stopped
+  // for the rest of the campaign. A save can fail for a moment (a script mid-call), so the battle waits for one
+  // that works, for a few seconds at most, while the scripts keep running.
+  storySavedForBattle(b, real) {
+    if (!this.galaxy.storyLuaSnapshot || !this.story?.persist) return true;
+    b.storyWait = (b.storyWait || 0) + real;
+    if (b.storyWait < (b.storyRetryAt || 0)) return false;
+    b.storySave = this.galaxy.storyLuaSnapshot();
+    if (b.storySave) return true;
+    b.storyRetryAt = b.storyWait + STORY_SAVE_RETRY_SECONDS;
+    return b.storyWait >= STORY_SAVE_WAIT_SECONDS;
+  }
+
+  playStoryMovie(name, done) {
+    if (this.net) return false;
+    this.storyMovie ||= new TacticalMovies(this, { missing: new Map() });
+    this.storyMovie.canvas.style.zIndex = '70';
+    this.storyMovie.play(name, { skippable: true });
+    this.storyMovie.onFinish = () => {
+      done();
+      if (!this.over) startStrategicMusic(this);
+    };
+    return true;
+  }
+
+  netStep(dt) {
+    if (this.over) return;
+    const held = this.paused || this.busy || this.held;
+    this.story?.update(held ? 0 : dt, false, 1 / LOGIC_FPS);
+    storyMoviesDone(this.story);
+    if (!held && !this.paused && !this.busy && !this.held && !this.over) this.simulate(dt);
+    if (this.pendingLinkedTactical) this.resolveNetLinked();
+    this.pendingBattle?.tick?.();
+    this.mpBattles?.tick();
+    stampIds(this.galaxy);
+  }
+  resolveNetLinked() {
+    resolveNetLinked(this);
+    this.mergeFleets();
+    for (const fleet of this.galaxy.fleets) if (!this.fleetViews.has(fleet)) this.fleetView(fleet);
+    this.ui?.refresh();
+    this.overview?.refresh();
+    this.radar?.refresh();
+  }
+
+  simulate(dt) {
+    nameGalacticUnits(this.galaxy);
+    {
+      {
+        const payments = stepIncome(this.galaxy, dt);
+        this.ai?.income(payments);
+        stepCorruption(this);
+        stepPolitics(this.galaxy, dt, (planet, old) => {
+          if (this.story) this.story.planetCaptured(planet, old);
+          else this.victory?.ownershipChanged();
+          this.ai?.invalidate();
+          this.galacticBattleChanged?.();
+        });
+        stepDetection(this);
+        this.ai?.update(dt);
+        const completed = stepProduction(
+          this.galaxy,
+          dt,
+          this.ai?.productionHooks,
+          i => this.battle?.p === i || this.pendingBattle?.request?.p === i
+        );
+        for (const x of completed.interrupted || [])
+          if (x.owner === this.me)
+            this.galacticLog?.message(
+              String(db.t('TEXT_TOOLTIP_INTERRUPTED_PRODUCTION')).replace('%s', db.t(x.planet.type.str('Text_ID')) || x.planet.name),
+              { urgent: true, color: [0, 193, 91], planet: x.planet.index, kind: 'production' }
+            );
+        if (completed.length) {
+          this.mergeFleets();
+          for (const f of this.galaxy.fleets) if (!this.fleetViews.has(f)) this.fleetView(f);
+          for (const done of completed) if (done.owner === this.me) this.audio.play(done.type.str('SFXEvent_Build_Complete'));
+          for (const done of completed)
+            if (done.owner === (this.localFaction ?? this.me))
+              this.galacticLog?.locate(done.planet, (db.t(done.type.str('Text_ID')) || done.type.name) + ' produced', 'production');
+          for (const done of completed)
+            if (done.tech !== undefined) {
+              this.story?.signalTech(done.owner, done.tech);
+              const p = this.galaxy.players.find(q => q.faction === done.owner);
+              if (done.owner === (this.localFaction ?? this.me) && p?.techUnlocked?.length)
+                this.audio?.play?.(db.faction(done.owner)?.str('SFXEvent_New_Construction_Options_Available'));
+            }
+          if (this.story)
+            for (const done of completed) {
+              const planet = this.galaxy.planets[done.planet];
+              this.story.scoringCall(
+                'Galactic_Production_End_Event',
+                this.story.planet(planet),
+                done.record ? this.story.object(done.record, planet, done.owner) : this.story.type(done.type)
+              );
+              constructStory(this.story, done.type, done.owner, planet);
+            }
+          for (const done of completed) this.battles.dirty.add(done.planet);
+        }
+        this.sweepEmptyFleets();
+        stepFleets(this.galaxy, dt * LOGIC_FPS, (f, p) => {
+          const raid = f.raid === p && isRaidForce(f) ? [...f.units] : null;
+          this.story?.fleetEntered?.({ ...f, raid: raid ? p : undefined }, this.galaxy.planets[p]);
+          delete f.raid;
+          if (raid) for (const u of raid) u.raiding = true;
+          if (!raid && blocks(this.galaxy, p, f.owner, f))
+            for (const o of pullIn(this.galaxy, p, f)) this.story?.fleetEntered?.(o, this.galaxy.planets[p]);
+          this.mergeFleets();
+          // the fleet it merged into in its own orbital slot, not just any of the owner's fleets here
+          const there =
+            this.galaxy.fleets.find(x => x.planet === p && x.owner === f.owner && !x.leg && (x.slot ?? 0) === (f.slot ?? 0)) || f;
+          this.checkConflict(there, p);
+          this.fireArrival(there, p);
+          if (f.landOn === p) {
+            delete f.landOn;
+            const planet = this.galaxy.planets[p];
+            if (!this.busy && planet && routeAllied(planet.owner, f.owner) && !blocks(this.galaxy, p, f.owner, f) && there.units.length)
+              this.asFaction(f.owner, () => this.land(there, p)); // every machine lands it, not just the owner's
+          }
+          if (raid) this.raidLanding(raid, p);
+        });
+        this.warnApproaching();
+        this.battles.update();
+        stepVisibility(this.galaxy, this.me, dt * LOGIC_FPS);
+        if (this.net) stepOtherVisibility(this.galaxy, dt * LOGIC_FPS);
+        if (this.galaxy.visibility?.revealed) this.audio?.playAudioEvent('SFXEvent_Planet_Revealed');
+        this.popCapWarning();
+        this.victory.update();
+      }
+    }
+  }
+
+  zoomStation(pv, i, real) {
+    const p = this.galaxy.planets[i],
+      owner = p.stationOwner || p.owner,
+      seen = owner === this.me || !!intelligence(this.galaxy, p)?.spaceLevel,
+      level = Math.min(5, p.spaceLevel || 0),
+      faction = db.faction(owner)?.name || '',
+      zoomed = pv.alt !== 2 && (this.view.zoom > 0 || this.view.dir > 0),
+      want =
+        zoomed && p.station && level > 0 && seen
+          ? /^(Empire|Rebel|Underworld)$/i.test(faction)
+            ? `${faction}_Star_Base_${level}`
+            : 'Pirate_Asteroid_Base'
+          : null;
+    if (pv.stationView && pv.stationView.name !== want) {
+      pv.stationView.inst?.root.parent?.remove(pv.stationView.inst.root);
+      pv.stationView = null;
+    }
+    if (!want) return;
+    if (!pv.stationView) {
+      const bone = pv.inst.bone('station_ALT1'),
+        file = db.type(want)?.str('Galactic_Model_Name');
+      const view = (pv.stationView = { name: want, yaw: 0, inst: null });
+      if (bone && file)
+        loadModel(file)
+          .then(inst => {
+            if (pv.stationView !== view || !inst) return;
+            const holder = pv.inst.root.parent || this.scene;
+            pv.inst.root.updateWorldMatrix(true, true);
+            inst.root.position.copy(holder.worldToLocal(bone.getWorldPosition(new THREE.Vector3())));
+            holder.add(inst.root);
+            view.inst = inst;
+          })
+          .catch(() => {});
+    }
+    const view = pv.stationView;
+    if (view.inst) {
+      if (!this.paused) view.yaw += (db.constants.num('Galactic_Zoom_In_Station_Rotation', 0.04) * real * LOGIC_FPS * LOGIC_FPS) / 1000;
+      view.inst.root.rotation.z = view.yaw;
+    }
+  }
+
+  present(real, elapsed, zoom) {
+    this.abilityParticles?.update(this.paused ? 0 : real * this.rate);
+    if (this.attachedParticles) for (const m of this.attachedParticles.values()) m.update(this.paused ? 0 : real * this.rate);
+    (this.corruptionVisuals ||= new CorruptionVisuals(this)).update(this.paused ? 0 : real * this.rate);
+    this.galacticLog?.update(elapsed);
+    this.locationUI?.update();
+    this.lightLoop();
+    if ((this.hudTimer -= real) <= 0) {
+      this.hudTimer = 0.25;
+      this.ui?.refresh();
+      this.overview?.refresh();
+      this.refreshZoomedInfo();
+      this.baseLayout?.refresh();
+      this.marketPanel?.refresh();
+      this.corruptionPanel?.refresh();
+      this.slicePanel?.refresh();
+      this.sabotagePanel?.refresh();
+    }
+    for (const f of this.galaxy.fleets) {
+      this.placeFleet(f);
+      const inst = this.fleetViews.get(f)?.inst;
+      if (f.leg && inst?.billboards.length) updateBillboards(inst, this.camera);
+    }
+    (this.fleetLines ||= new FleetLines(this.scene)).update(this.galaxy, this.me, o => this.factionColor(o));
+    for (let i = 0; i < this.planetViews.length; i++) {
+      const pv = this.planetViews[i];
+      if (!pv?.inst) continue;
+      let state = !intelligence(this.galaxy, this.galaxy.planets[i])?.discovered ? 2 : this.view.zoom > 0 || this.view.dir > 0 ? 1 : 0;
+      if (state && !pv.inst.alts?.[state]?.length) state = 0;
+      if (pv.alt !== state) {
+        pv.alt = state;
+        for (const [n, meshes] of (pv.inst.alts || []).entries())
+          if (meshes) for (const m of meshes) m.visible = n === state && !m.userData.hiddenByDefault;
+      }
+      this.zoomStation(pv, i, real);
+      if (this.view.planet === i && (this.view.zoom > 0 || this.view.dir > 0)) this.planetDetail(i);
+      if (pv.inst.billboards.length && !pv.inst.root.userData.culled) updateBillboards(pv.inst, this.camera);
+    }
+    if (this.marker) this.marker.root.visible = this.selected >= 0 && this.view.zoom === 0 && this.view.dir <= 0;
+    if (this.marker && this.marker.billboards.length) updateBillboards(this.marker, this.camera);
+    if (this.marker?.root.visible) {
+      this.tintMarker();
+      this.orientMarker();
+    }
+    this.updateRoutes(real, zoom);
+    this.hover = this.mouse.in ? this.pick(this.mouse.x, this.mouse.y) : -1;
+    this.updateSceneMatrices();
+    this.scene.matrixWorldAutoUpdate = false;
+    try {
+      renderGalacticScenes(this.renderer, this.camera, this.scene, this.backgroundScene, this.midgroundScene, this.midforegroundScene);
+    } finally {
+      this.scene.matrixWorldAutoUpdate = true;
+    }
+    if (this.renderer.endFrame) this.renderer.endFrame();
+    if (this.namesDue(real, zoom)) this.drawNames(zoom);
+    this.drawCountdowns();
+    this.overview?.update();
+    this.corruptionTip();
+    this.updatePointer();
+    this.radar?.drawFrame(real);
+    this.radar?.tick(real);
+  }
+
+  drawCountdowns() {
+    const lines = [];
+    for (const p of this.galaxy.planets)
+      for (const queue of [p.production?.space, p.production?.ground]) {
+        const q = queue?.[0];
+        if (!q || !q.type.bool('Build_Countdown_Timer')) continue;
+        const left = Math.max(0, Math.floor(q.left ?? 0)) + 1,
+          rgba = q.type.str('Build_Countdown_Text_RGBA')
+            .split(/[\s,]+/)
+            .map(parseFloat)
+            .filter(Number.isFinite);
+        lines.push({
+          text: db.t(q.type.str('Build_Countdown_Text_ID')) + ' ' + String(Math.floor(left / 60)).padStart(2, '0') + ':' + String(left % 60).padStart(2, '0'),
+          color: rgba.length >= 3 ? `rgba(${rgba[0]},${rgba[1]},${rgba[2]},${(rgba[3] ?? 255) / 255})` : '#fff'
+        });
+      }
+    const box = (this.countdownBox ||= Object.assign(document.createElement('div'), { id: 'galactic-countdowns' }));
+    if (!lines.length) {
+      if (box.isConnected) box.remove();
+      return;
+    }
+    if (!box.isConnected) {
+      const c = db.constants,
+        point = c.num('Game_Play_UI_Countdown_Font_Size', 0),
+        size = point > 0 ? fontPixels(innerHeight, point) : 16;
+      box.style.cssText = `position:fixed;left:${c.num('GUI_Strategic_Countdown_Timers_Screen_X', 0.005) * 100}%;top:${
+        c.num('GUI_Strategic_Countdown_Timers_Screen_Y', 0.02) * 100
+      }%;pointer-events:none;z-index:6;white-space:pre;font:${size}px ${fontFamily(
+        c.str('Game_Play_UI_Countdown_Font_Name', '').trim() || 'Arial'
+      )};text-shadow:1px 1px 0 #000`;
+      document.body.appendChild(box);
+    }
+    const signature = lines.map(l => l.text + l.color).join('|');
+    if (box.dataset.sig === signature) return;
+    box.dataset.sig = signature;
+    const spacing = db.constants.num('GUI_Strategic_Countdown_Timers_Screen_Spacing', 0.05) * innerHeight;
+    box.replaceChildren(
+      ...lines.map((l, i) => {
+        const row = document.createElement('div');
+        row.textContent = l.text;
+        row.style.cssText = `position:absolute;left:0;top:${i * spacing}px;color:${l.color}`;
+        return row;
+      })
+    );
+  }
+
+  drawPlanetStatus(ctx, p, point, scale, ratio) {
+    for (const s of this.statusStyles || []) {
+      const name = p.type.str(s.tag).trim();
+      const img = name && this.tinted(name, s.ownerTint ? this.factionColor(displayOwner(this.galaxy, p)) : [1, 1, 1]);
+      if (!img) continue;
+      const z = scale * ratio * s.scale,
+        cx = (point.x + s.offset[0] * scale) * ratio,
+        cy = (point.y - s.offset[1] * scale) * ratio;
+      ctx.drawImage(img, cx - (img.width * z) / 2, cy - (img.height * z) / 2, img.width * z, img.height * z);
+      (this.nextFeatureIcons ||= []).push({
+        p: p.index,
+        icon: name,
+        style: s,
+        x: cx / ratio,
+        y: cy / ratio,
+        w: (img.width * z) / ratio,
+        h: (img.height * z) / ratio
+      });
+    }
+  }
+
+  pickFeatureIcon(x, y) {
+    return (this.featureIcons || []).find(i => Math.abs(i.x - x) <= i.w / 2 && Math.abs(i.y - y) <= i.h / 2) || null;
+  }
+
+  statusIcons(p, v) {
+    const s = this.statusRow,
+      out = [],
+      me = String(this.me).toUpperCase(),
+      up = x => String(x || '').toUpperCase();
+    const named = t => !!t && (t.bool('Is_Named_Hero') || t.list('Company_Units').some(n => db.type(n)?.bool('Is_Named_Hero')));
+    const owners = new Set(),
+      here = this.orbitIndex ? this.orbitIndex.get(p.index) || [] : this.galaxy.fleets.filter(f => f.planet === p.index && !f.leg);
+    for (const f of here)
+      for (const u of f.units)
+        if (!u.dead && named(u.carries || u.type) && (up(f.owner) === me || !strategicStealth(u, f.owner))) owners.add(up(f.owner));
+    for (const u of p.garrison) if (named(u.carries || u.type) && (up(u.owner) === me || v?.groundCount)) owners.add(up(u.owner));
+    if (this.simplifiedFactionColors ?? this.setup.simplifiedFactionColors ?? false) {
+      if (owners.has(me)) out.push({ name: s.hero.textures[0], scale: s.hero.scale });
+      if ([...owners].some(o => o !== me)) out.push({ name: s.hero.textures[1], scale: s.hero.scale });
+    } else
+      ['Good_Side_Name', 'Evil_Side_Name', 'Corrupt_Side_Name'].forEach((k, i) => {
+        if (owners.has(up(db.constants.str(k)))) out.push({ name: s.hero.textures[2 + i], scale: s.hero.scale });
+      });
+    if (up(p.owner) === me && (p.production?.space?.some(q => up(q.owner) === me) || p.production?.ground?.some(q => up(q.owner) === me)))
+      out.push({ name: s.build.textures[0], scale: s.build.scale });
+    const siphon = p.creditSiphonOwner;
+    if (siphon && siphon !== -1) {
+      const style = up(siphon) === me ? s.smuggler : s.smuggled;
+      if (style?.textures[0]) out.push({ name: style.textures[0], scale: style.scale });
+    }
+    if (s.hunter?.textures[0] && up(p.owner) !== me) {
+      const orbit = here.filter(f => f.units.length);
+      if (politicalGroups(this.galaxy, p, orbit).has(14)) out.push({ name: s.hunter.textures[0], scale: s.hunter.scale });
+    }
+    const type = p.currentCorruption ?? -1,
+      icons = db.constants.str('Corruption_Planet_Icon').split(/\s+/).filter(Boolean);
+    const corrupt = type === -1 ? db.faction(this.me)?.bool('Benefits_From_Corruption') && icons[8] : this.filters & 4 && icons[type];
+    if (corrupt) out.push({ name: corrupt, scale: s.corruption.scale, corruption: type });
+    return out;
+  }
+
+  drawCorruption(ctx, p, point, scale, ratio, v) {
+    const s = this.statusRow;
+    let x = (point.x + s.start[0] * scale) * ratio;
+    const y = (point.y - (s.start[1] + (this.filters & 1 ? s.value : 0) + (this.filters & 2 ? s.ground : 0)) * scale) * ratio;
+    for (const item of this.statusIcons(p, v)) {
+      const img = item.name && this.tinted(item.name, [1, 1, 1]),
+        z = scale * ratio * item.scale;
+      if (!img || !(z > 0)) continue;
+      const cx = x + (img.width * z) / 2;
+      x += img.width * z;
+      ctx.drawImage(img, cx - (img.width * z) / 2, y - (img.height * z) / 2, img.width * z, img.height * z);
+      if (item.corruption !== undefined)
+        (this.nextIcons ||= []).push({
+          p: p.index,
+          type: item.corruption,
+          x: cx / ratio,
+          y: y / ratio,
+          w: (img.width * z) / ratio,
+          h: (img.height * z) / ratio
+        });
+    }
+    if (p.corruptionKind) {
+      const percent = Math.trunc(
+        Math.max(
+          0,
+          Math.min(
+            1,
+            ((this.galaxy.time || 0) - (p.corruptionStart || 0)) / Math.max(1e-6, (p.corruptionEnd || 0) - (p.corruptionStart || 0))
+          )
+        ) * 100
+      );
+      const text = String(db.t(p.corruptionKind === 'remove' ? 'TEXT_CORRUPTION_REMOVE_PERCENT' : 'TEXT_CORRUPTION_PERCENT'))
+        .replace('%d%%', percent + '%')
+        .replace('%d', percent);
+      ctx.font = `${6 * 1.6 * scale}px ${fontFamily('EmpireAtWar-Medium')}`;
+      ctx.textBaseline = 'middle';
+      ctx.lineJoin = 'round';
+      ctx.lineWidth = 2 * scale;
+      ctx.fillStyle = 'rgb(255,242,0)';
+      const tx = (point.x + 30 * scale) * ratio,
+        ty = (point.y - 15 * scale) * ratio;
+      ctx.textAlign = 'left';
+      ctx.strokeStyle = '#000';
+      ctx.strokeText(text, tx, ty);
+      ctx.fillText(text, tx, ty);
+    }
+  }
+
+  drawPips(ctx, p, v, col, point, scale, ratio) {
+    const counts = [v.spaceLevel ? p.spaceLevel || 0 : 0, v.groundLevel ? p.groundStructures.length : 0];
+    const caps = [Math.min(5, planetMaxStarbase(p)), Math.min(9, planetMaxGroundSlots(p))];
+    for (let row = 0; row < 2; row++) {
+      const s = this.pipStyles[row],
+        z = scale * ratio * s.scale;
+      let dx = 0;
+      for (let i = 0; i < caps[row]; i++) {
+        const full = i < counts[row],
+          tint = full ? col : col.map(c => Math.floor(c * 255) >> 1).map(c => c / 255);
+        const img = this.tinted(s.textures[full ? 0 : 1], tint);
+        if (!img) continue;
+        const px = (point.x + s.offset[0] * scale) * ratio + dx,
+          py = (point.y - (s.offset[1] - (this.filters & 1 ? 11 : 0)) * scale) * ratio;
+        ctx.drawImage(img, px - (img.width * z) / 2, py - (img.height * z) / 2, img.width * z, img.height * z);
+        dx += img.width * z;
+      }
+    }
+  }
+
+  async warmNameFonts() {
+    if (!this.nameStyle) return;
+    this.labelRasterCache.clear();
+    const s = this.nameStyle,
+      v = this.valueStyle;
+    const fonts = await Promise.all(
+      [...new Set([s.font, ...s.fonts])]
+        .map(face => loadComponentFont(face, dialogFontPixels(uiTextHeight(), s.pt)))
+        .concat([loadComponentFont(v.font, dialogFontPixels(uiTextHeight(), v.pt))])
+    );
+    const text = this.planetViews.map(p => p.name.toUpperCase()).join('');
+    await Promise.all(fonts.filter(Boolean).map(font => font.ensure(text)));
+  }
+
+  drawNameGlyphs(ctx, text, face, style, col, px, py, ratio) {
+    const font = componentFont(face, dialogFontPixels(uiTextHeight(), style.pt));
+    if (!font) return false;
+    const key = JSON.stringify([text, face, innerHeight, col, style.outline]);
+    let canvas = this.labelRasterCache.get(key);
+    if (!canvas) {
+      const image = nativeTextPixels(nativeTextMask(font, text), {
+        top: col.map(c => Math.round(c * 255)).concat(255),
+        outline: style.outline
+      });
+      canvas = document.createElement('canvas');
+      canvas.width = image.width;
+      canvas.height = image.height;
+      canvas.getContext('2d').putImageData(new ImageData(image.pixels, image.width, image.height), 0, 0);
+      if (this.labelRasterCache.size >= 512) this.labelRasterCache.delete(this.labelRasterCache.keys().next().value);
+      this.labelRasterCache.set(key, canvas);
+    }
+    const scale = style.scale;
+    if (style.center) px -= (canvas.width * ratio * scale) / 2;
+    ctx.drawImage(
+      canvas,
+      Math.floor(px / ratio + 0.5) * ratio,
+      Math.floor(py / ratio - (canvas.height * scale) / 2 + 0.5) * ratio,
+      canvas.width * ratio * scale,
+      canvas.height * ratio * scale
+    );
+    return true;
+  }
+
+  flashStack(key, cycles = 3) {
+    const speed = db.constants.num('GUI_Cycle_Speed', 5) || 5;
+    (this.stackFlashes ||= new Map()).set(key, { start: performance.now(), end: performance.now() + (cycles * 2 * Math.PI * 1000) / speed, speed });
+  }
+
+  stackFade(key) {
+    const f = this.stackFlashes?.get(key);
+    if (!f) return 1;
+    const now = performance.now();
+    if (now >= f.end) {
+      this.stackFlashes.delete(key);
+      return 1;
+    }
+    return 0.5 + 0.5 * Math.cos(((now - f.start) / 1000) * f.speed);
+  }
+
+  // The label overlay repaints when the camera, pointer, selection, drag or filters change, while a stack flashes, and every 0.1 s otherwise.
+  namesDue(dt, zoom) {
+    const c = this.camera,
+      M = this.mouse,
+      k = (this.namesKey ||= []);
+    let i = 0,
+      same = true;
+    const put = v => {
+      if (!Object.is(k[i], v)) {
+        k[i] = v;
+        same = false;
+      }
+      i++;
+    };
+    for (const e of c.matrixWorld.elements) put(e);
+    for (const e of c.projectionMatrix.elements) put(e);
+    put(zoom);
+    put(this.view.zoom);
+    put(this.names.width);
+    put(this.names.height);
+    put(innerWidth);
+    put(innerHeight);
+    put(this.selected);
+    put(this.hover);
+    put(this.filters);
+    put(M.x);
+    put(M.y);
+    put(M.in);
+    put(this.dragFleet);
+    put(this.dragGround);
+    put(this.galaxy.fleets.length);
+    if ((this.namesIn = (this.namesIn || 0) - dt) <= 0 || !same || this.stackFlashes?.size) {
+      this.namesIn = 0.1;
+      return true;
+    }
+    return false;
+  }
+
+  drawNames(zoom) {
+    const cv = this.names,
+      x = cv.getContext('2d'),
+      r = cv.width / innerWidth,
+      s = this.nameStyle;
+    x.setTransform(1, 0, 0, 1, 0, 0);
+    x.clearRect(0, 0, cv.width, cv.height);
+    const alpha = Math.max(0, 1 - this.view.zoom * 10);
+    this.lastSpots = [];
+    this.lastSurfaceSpots = [];
+    this.nameHits = [];
+    if (!alpha) return;
+    const scale = this.overlayScale(),
+      ui = scale * r;
+    let orbit = null;
+    x.globalAlpha = alpha;
+    const index = (this.orbitIndex = new Map());
+    for (const f of this.galaxy.fleets)
+      if (!f.leg) {
+        const list = index.get(f.planet);
+        if (list) list.push(f);
+        else index.set(f.planet, [f]);
+      }
+    this.galaxy.planets.forEach((p, i) => {
+      const pv = this.planetViews[i],
+        point = pv?.show && this.overlayPoint(p.pos);
+      if (!point) return;
+      const v = intelligence(this.galaxy, p),
+        { ring: col, ink } = this.planetLabelColors(p);
+      const ring = i !== this.selected && !!this.ringComp.texture && this.tinted(this.ringComp.texture, col);
+      if (ring) {
+        const z = ui * this.ringComp.scale;
+        x.globalAlpha = alpha * this.ringComp.alpha;
+        x.drawImage(ring, point.x * r - (ring.width * z) / 2, point.y * r - (ring.height * z) / 2, ring.width * z, ring.height * z);
+        x.globalAlpha = alpha;
+      }
+      const px = point.x * r + (s.offset[0] + s.text[0]) * ui,
+        py = point.y * r - (s.offset[1] + s.text[1]) * ui;
+      const count = v?.groundLevel ? p.groundStructures.length : 0;
+      const level =
+        count < db.constants.num('Num_Structures_For_Medium_Planet_Name', 3)
+          ? 0
+          : count < db.constants.num('Num_Structures_For_Large_Planet_Name', 5)
+            ? 1
+            : 2;
+      x.font = `${s.pt * 1.6 * ui * s.scale}px ${fontFamily(s.fonts[level] || s.font)}`;
+      x.textBaseline = 'middle';
+      x.lineJoin = 'round';
+      x.lineWidth = 2 * ui * s.scale;
+      x.fillStyle = `rgb(${ink.map(c => Math.round(c * 255)).join(',')})`;
+      x.textAlign = s.center ? 'center' : 'left';
+      if (!this.drawNameGlyphs(x, pv.name.toUpperCase(), s.fonts[level] || s.font, s, ink, px, py, r)) {
+        if (s.outline) {
+          x.strokeStyle = '#000';
+          x.strokeText(pv.name.toUpperCase(), px, py);
+        }
+        x.fillText(pv.name.toUpperCase(), px, py);
+      }
+      x.textAlign = 'left';
+      {
+        const h = s.pt * 1.6 * ui * s.scale,
+          w = x.measureText(pv.name.toUpperCase()).width / r;
+        this.nameHits.push({ i, x: px / r - (s.center ? w / 2 : 0), y: (py - h / 2) / r, w, h: h / r });
+      }
+      if (this.filters & 1) {
+        const s = this.valueStyle,
+          text = signedIncome(displayIncome(this.galaxy, p, (orbit ||= orbitFleets(this.galaxy))));
+        x.font = `${s.pt * 1.6 * ui * s.scale}px ${fontFamily(s.font)}`;
+        const vx = (point.x + s.offset[0] * scale) * r,
+          vy = (point.y - s.offset[1] * scale) * r;
+        if (!this.drawNameGlyphs(x, text, s.font, s, ink, vx, vy, r)) {
+          if (s.outline) {
+            x.strokeStyle = '#000';
+            x.strokeText(text, vx, vy);
+          }
+          x.fillText(text, vx, vy);
+        }
+      }
+      if (v?.discovered && this.filters & 2) this.drawPips(x, p, v, col, point, scale, r);
+      if (v?.discovered) this.drawCorruption(x, p, point, scale, r, v);
+      if (v?.discovered && this.filters & 4) this.drawPlanetStatus(x, p, point, scale, r);
+    });
+    this.orbitIndex = null;
+    const put = (units, owner, comp, sx, sy, empty = false, fleet = null, flashKey = fleet) => {
+      const badge =
+        comp === this.fleetComp && units.length
+          ? units.every(u => strategicStealth(u, owner))
+            ? 'i_icon_stealth.tga'
+            : fleet && isRaidForce(fleet)
+              ? 'i_icon_raid.tga'
+              : null
+          : null;
+      const img = this.stackPicture(units, owner, comp, empty, units.length, null, badge),
+        z = ui * comp.scale;
+      if (!img) return;
+      const fade = flashKey ? this.stackFade(flashKey) : 1,
+        before = x.globalAlpha;
+      x.globalAlpha = before * fade;
+      x.drawImage(img, sx * r - (img.width * z) / 2, sy * r - (img.height * z) / 2, img.width * z, img.height * z);
+      x.globalAlpha = before;
+    };
+    this.lastSpots = this.stackSpots(scale);
+    for (const s of this.lastSpots)
+      if (!s.f || s.f !== this.dragFleet)
+        put(s.units || s.f?.units || [], s.f?.owner || this.me, this.fleetComp, s.x, s.y, !s.f, s.f, s.f && 'slot:' + s.p + ':' + (s.f.slot ?? 0));
+    this.corruptionIcons = this.nextIcons || [];
+    this.nextIcons = [];
+    this.featureIcons = this.nextFeatureIcons || [];
+    this.nextFeatureIcons = [];
+    this.lastSpecialSpots = this.specialSpots(scale);
+    this.lastSurfaceSpots = this.surfaceSpots(scale);
+    for (const s of this.lastSurfaceSpots)
+      if (this.dragGround !== s.p) {
+        x.globalAlpha = alpha * (s.empty ? 0.5 : 1);
+        put(s.units, s.empty ? this.me : this.galaxy.planets[s.p].owner, this.groundComp, s.x, s.y, s.empty, null, 'army:' + s.p);
+      }
+    x.globalAlpha = alpha;
+    if (this.dragGround !== undefined) {
+      const p = this.galaxy.planets[this.dragGround];
+      put(
+        p.garrison.filter(u => u.owner === this.me),
+        this.me,
+        this.groundComp,
+        this.mouse.x,
+        this.mouse.y
+      );
+    }
+    for (const s of this.lastSpecialSpots) {
+      const hover = this.pickSpecial(this.mouse.x, this.mouse.y) === s,
+        c = this.specialComp,
+        frame = this.tinted(hover && c.over ? c.over : c.textures[0], [1, 1, 1]),
+        z = ui * c.scale;
+      if (frame) x.drawImage(frame, s.x * r - (frame.width * z) / 2, s.y * r - (frame.height * z) / 2, frame.width * z, frame.height * z);
+      x.font = `${6 * 1.6 * ui}px ${fontFamily('EmpireAtWar-Medium')}`;
+      x.textBaseline = 'middle';
+      x.textAlign = 'right';
+      x.fillStyle = `rgb(${c.color.slice(0, 3).join(',')})`;
+      x.fillText(s.slot.label, (s.x + c.text[0] * ui) * r, (s.y + c.text[1] * ui) * r);
+      x.textAlign = 'left';
+    }
+    if (this.dragFleet) put(this.dragFleet.units, this.dragFleet.owner, this.fleetComp, this.mouse.x, this.mouse.y);
+    if ((this.dragFleet || this.dragGround !== undefined) && this.mouse.in !== false) {
+      const orbit = this.pickStack(this.lastSpots, this.mouse.x, this.mouse.y),
+        surface = this.dragFleet && !orbit ? this.pickStack(this.lastSurfaceSpots, this.mouse.x, this.mouse.y) : null;
+      const takes = orbit && (this.dragFleet ? orbit.f !== this.dragFleet : !orbit.f || orbit.f.owner === this.me);
+      const spot = takes ? orbit : surface;
+      if (spot) {
+        const comp = spot === surface ? this.groundComp : this.fleetComp,
+          frame = comp.over && this.tinted(comp.over, [1, 1, 1]),
+          z = ui * comp.scale;
+        if (frame)
+          x.drawImage(frame, spot.x * r - (frame.width * z) / 2, spot.y * r - (frame.height * z) / 2, frame.width * z, frame.height * z);
+      }
+    }
+    if (this.dragFleet && this.mouse.in !== false && canBribe(this.dragFleet.owner)) {
+      const f = this.dragFleet,
+        overRadar = this.radar?.contains(this.mouse.x, this.mouse.y);
+      const to = overRadar
+        ? this.radar.pick(this.mouse.x, this.mouse.y)
+        : (this.pickStack(this.lastSpots, this.mouse.x, this.mouse.y)?.p ??
+          this.pickStack(this.lastSurfaceSpots, this.mouse.x, this.mouse.y)?.p ??
+          this.pickSpecial(this.mouse.x, this.mouse.y)?.p ??
+          this.hover);
+      const memo = this.bribeMemo,
+        id = f.planet + '>' + to + '@' + Math.floor(this.galaxy.time);
+      if (!memo || memo.f !== f || memo.id !== id) this.bribeMemo = { f, id, total: to >= 0 ? bribeQuote(this.galaxy, f, to, this.me) : 0 };
+      if (this.bribeMemo.total > 0) {
+        const plate = this.tinted('I_bribe.tga', [1, 1, 1]),
+          pw = plate?.width ?? 182,
+          ph = plate?.height ?? 31;
+        const cx = this.mouse.x * r + (pw / 2 + 20) * ui,
+          py = this.mouse.y * r + (ph / 2 + 20 - 7) * ui,
+          px = cx;
+        if (plate) x.drawImage(plate, cx - (pw * ui) / 2, this.mouse.y * r + 20 * ui, pw * ui, ph * ui);
+        const pay = (this.galaxy.players.find(p => p.faction === this.me)?.credits ?? 0) >= this.bribeMemo.total;
+        x.font = `${7 * 1.6 * ui}px ${fontFamily('EmpireAtWar-Medium')}`;
+        x.textBaseline = 'middle';
+        x.textAlign = 'left';
+        const put = (text, dx, color) => {
+          x.fillStyle = 'rgba(0,0,0,0.8)';
+          x.fillText(text, px + (dx + 1) * ui, py + ui);
+          x.fillStyle = color;
+          x.fillText(text, px + dx * ui, py);
+        };
+        put(db.t('TEXT_BRIBE_DISPLAY_TEXT'), -78, 'rgb(64,255,64)');
+        put(String(this.bribeMemo.total), 47, pay ? 'rgb(255,255,255)' : 'rgb(255,0,0)');
+      }
+    }
+    x.globalAlpha = 1;
+  }
+}

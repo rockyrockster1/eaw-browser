@@ -1,0 +1,424 @@
+import { db } from '../gamedata.js';
+import { markers } from './campaignbattle.js';
+import { takeUnitName } from './unitnames.js';
+import { tickGarrisons } from './landgarrison.js';
+import { assignBaseLayout, layoutMarkerGroups } from './baselayoutdata.js';
+
+const normalize = s => s.toUpperCase().replace(/[\s_]+/g, ' ');
+const relevant = t => t.bool('Victory_Relevant', true) || t.bool('Land_Victory_Relevant');
+
+export function pathfinder(units, authoredHero = '') {
+  const named = String(authoredHero).toUpperCase();
+  const selected = units.find(
+    u =>
+      u.pathfinder ||
+      (!!named &&
+        (u.type.toUpperCase() === named ||
+          db
+            .type(u.type)
+            ?.list('Company_Units')
+            .some(n => n.toUpperCase() === named)))
+  );
+  if (selected) return selected;
+  const hero = u => {
+    const t = db.type(u.type);
+    return t && (/hero/i.test(t.tag) || t.bool('Is_Named_Hero') || t.list('Company_Units').some(n => /hero/i.test(db.type(n)?.tag || '')));
+  };
+  for (const heroes of [false, true]) {
+    const list = units.filter(u => hero(u) === heroes);
+    for (const name of db.constants.list('Preferred_Pathfinder_Types')) {
+      const u = list.find(u => u.type.toUpperCase() === name.toUpperCase());
+      if (u) return u;
+    }
+    if (list.length) return list[0];
+  }
+  return units[0];
+}
+
+function staysInTransport(t) {
+  const stays = x => !!x && x.bool('Stay_In_Transport_During_Ground_Battle') && !x.str('Unique_Ground_Unit');
+  const inner = t.list('Company_Units').map(n => db.type(n));
+  return inner.length ? inner.every(stays) : stays(t);
+}
+
+function remember(book, gid, squad) {
+  const squads = squad ? squad.mates || [squad] : [];
+  book.companies.set(gid, squads);
+  takeUnitName(squads, book.names?.get(gid));
+}
+
+// The names the galactic objects bring into the battle, by their record.
+const recordNames = records => new Map(records.filter(record => record && record.unitName).map(record => [record.gid, record.unitName]));
+
+export function structureMarkers(map, type) {
+  const compatible = map.objects.filter(o =>
+    o.type.list('Marker_For_Specific_Object_Type').some(n => n.toUpperCase() === type.name.toUpperCase())
+  );
+  if (compatible.length) return compatible;
+  const groups = layoutMarkerGroups(map.objects.map(o => ({ ...o, x: o.pos[0], y: o.pos[1] })));
+  return /^OUT_BASE$/i.test(type.str('Base_Position')) ? [...groups.outside, ...groups.inside] : [...groups.inside, ...groups.outside];
+}
+
+export function savedCompanyMarker(map, markerId) {
+  const slot = map.objects.find(o => o.id === markerId && normalize(o.type.name) === 'DEFENDING FORCES POSITION');
+  return slot ? { x: slot.pos[0], y: slot.pos[1], heading: (slot.rot[2] * Math.PI) / 180 - Math.PI / 2 } : null;
+}
+
+export async function placeLandInvasion(w, map, cb) {
+  const a = cb.attacker,
+    d = cb.defender;
+  w.campaignAttacker = a.side;
+  if (cb.linked && !cb.linked.sandbox)
+    return {
+      companies: new Map(),
+      structures: new Map(),
+      replacements: new Map(),
+      proxyStructures: new Set(),
+      lostStructures: new Set(),
+      transports: new Map(),
+      waiting: [],
+      pending: 0,
+      absent: [],
+      persistent: new Map(),
+      anchors: {}
+    };
+  const defs = markers(map, 'Defending Forces Position'),
+    defend = defs[0];
+  if (!defend) throw new Error('Campaign land map has no Defending Forces Position');
+  const entries = markers(map, 'Attacker Entry Position');
+  const d3 = (p, q) => (p.x - q.x) ** 2 + (p.y - q.y) ** 2 + ((p.z || 0) - (q.z || 0)) ** 2;
+  let entry = [...entries].sort((p, q) => d3(p, defend) - d3(q, defend))[0];
+  if (!entry) throw new Error('Campaign land map has no Attacker Entry Position');
+  const book = {
+    companies: new Map(),
+    structures: new Map(),
+    replacements: new Map(),
+    proxyStructures: new Set(),
+    lostStructures: new Set(),
+    transports: new Map(),
+    waiting: [],
+    pending: 0,
+    absent: [],
+    planetType: db.type(cb.planetType),
+    anchors: { [a.side]: entry, [d.side]: defend },
+    contained: new Map(),
+    names: recordNames([...(a.units || []), ...(d.units || []), ...(d.structures || [])])
+  };
+  book.persistent = new Map();
+  book.records = [];
+  const finishSite = w.finishSite.bind(w),
+    positionKey = site => site.x + ':' + site.y;
+  w.finishSite = async (site, type, side) => {
+    const unit = await finishSite(site, type, side),
+      pad = site.pad || site.mdu?.type;
+    const held = book.persistent.get(positionKey(site));
+    if (held?.unit && (held.unit.dead || held.site?.structure !== held.unit)) {
+      book.persistent.delete(positionKey(site));
+      book.records = book.records.filter(r => r !== held);
+    }
+    if (unit && !cb.linked?.sandbox && pad?.bool('Tactically_Built_Child_Object_Persists') && !book.persistent.has(positionKey(site)))
+      book.persistent.set(positionKey(site), {
+        unit,
+        site,
+        type: type.name,
+        owner: cb.sides[side === a.side ? 0 : 1],
+        position: [site.x, site.y, site.z]
+      });
+    return unit;
+  };
+  for (const saved of d.tacticalStructures || []) {
+    const site = w.sites.find(s => s.pad && Math.abs(s.x - saved.position[0]) < 0.0001 && Math.abs(s.y - saved.position[1]) < 0.0001),
+      type = db.type(saved.type),
+      record = { type: saved.type, owner: saved.owner, position: saved.position.slice(), unit: null, site: site || null };
+    book.records.push(record);
+    if (!site || !type || book.persistent.has(positionKey(site))) continue;
+    book.persistent.set(positionKey(site), record);
+    record.unit = await w.finishSite(site, type, saved.owner === cb.sides[0] ? a.side : d.side);
+  }
+  const records = d.structures.flatMap(s => {
+    const type = db.type(s.type);
+    return type ? [{ ...s, type, owner: d.side }] : [];
+  });
+  const layout = assignBaseLayout(
+    { owner: d.side, groundStructures: records, garrison: [] },
+    map.objects.map(o => ({ ...o, x: o.pos[0], y: o.pos[1] }))
+  );
+  const build = async slot => {
+    const record = slot.record,
+      additional = slot.type !== record.type,
+      other = !additional && db.type(record.type.str('Place_Other_Type_At_Every_Specific_Marker_Position'));
+    const type = other || slot.type,
+      mark = slot.marker;
+    const site = {
+      base: true,
+      side: d.side,
+      point: null,
+      pad: null,
+      x: mark.pos[0],
+      y: mark.pos[1],
+      z: mark.pos[2],
+      rot: mark.rot,
+      scale: mark.scale || 1,
+      options: [],
+      structure: null,
+      building: null
+    };
+    w.sites.push(site);
+    const u = await w.finishSite(site, type, d.side);
+    if (!additional && u) {
+      const objects = book.structures.get(record.gid) || [];
+      objects.push(u);
+      takeUnitName(u, record.unitName);
+      book.structures.set(record.gid, objects);
+      if (other) {
+        book.replacements.set(u, record.gid);
+        book.proxyStructures.add(record.gid);
+      }
+    }
+  };
+  const slots = layout.buildings.filter(s => s.record);
+  for (const s of slots.filter(s => s.type === s.record.type && s.record.type.str('Place_Other_Type_At_Every_Specific_Marker_Position')))
+    await build(s);
+  for (const s of slots.filter(s => s.type === s.record.type && !s.record.type.str('Place_Other_Type_At_Every_Specific_Marker_Position')))
+    await build(s);
+  for (const s of slots.filter(s => s.type !== s.record.type)) await build(s);
+  for (const record of records) if (!book.structures.has(record.gid)) book.absent.push(record.gid);
+  const spawn = async (u, side, at) => {
+    const open = w.nearestOpen(at.x, at.y);
+    if (!open) {
+      book.absent.push(u.gid);
+      return;
+    }
+    remember(book, u.gid, await w.spawn(u.type, open.x, open.y, at.heading || 0, side));
+  };
+  const shelters = (w.units || [])
+    .filter(u => !u.dead && u.type.bool('Can_Contain_Heroes_During_Ground_Battle'))
+    .sort((x, y) => (y.maxHealth || 0) - (x.maxHealth || 0));
+  const stay = (r, t, side) => {
+    const i = shelters.findIndex(u => u.side === side),
+      home = i >= 0 ? shelters.splice(i, 1)[0] : null;
+    if (home) {
+      book.contained.set(r.gid, home);
+      w.carryBonuses?.(t, home);
+    } else {
+      book.absent.push(r.gid);
+      w.carryBonuses?.(t, null, [], side);
+    }
+  };
+  for (let i = 0; i < d.units.length; i++) {
+    const r = d.units[i],
+      t = db.type(r.type);
+    if (t && staysInTransport(t)) {
+      stay(r, t, d.side);
+      continue;
+    }
+    await spawn(r, d.side, savedCompanyMarker(map, r.markerId) || defs[i % defs.length]);
+  }
+  const preventer = w.units.find(
+    u => !u.dead && u.side !== a.side && u.type.behaviors().has('DUMMY_GROUND_STRUCTURE') && u.type.num('Reinforcement_Prevention_Radius', 0) !== 0
+  );
+  if (preventer) {
+    const at = { x: preventer.x, y: preventer.y, z: preventer.z || 0 };
+    entry = [...entries].sort((p, q) => d3(q, at) - d3(p, at))[0];
+    book.anchors[a.side] = entry;
+  }
+  const landing = a.units.filter(u => {
+    const t = db.type(u.type);
+    if (!t || !staysInTransport(t)) return true;
+    stay(u, t, a.side);
+    return false;
+  });
+  const leads = landing.filter(u => u.lead);
+  const starting = new Set(a.raid && leads.length ? leads : [pathfinder(leads.length ? leads : landing, cb.linked?.hero)]);
+  for (const u of landing) {
+    const type = db.type(u.type);
+    if (!type) continue;
+    if (starting.has(u)) await spawn(u, a.side, entry);
+    else {
+      w.ready[a.side].push(type);
+      book.waiting.push({ ...u, side: a.side, type });
+    }
+  }
+  for (const p of w.points.filter(p => p.reinforce)) {
+    const counted = w.units.filter(
+      u =>
+        !u.dead &&
+        u.side >= 0 &&
+        u.side < w.factions.length &&
+        (u.captures || u.side === a.side) &&
+        (u.x - p.x) ** 2 + (u.y - p.y) ** 2 + ((u.z || 0) - (p.z || 0)) ** 2 <= p.radius * p.radius
+    );
+    if (counted.length) {
+      const owner = p.side >= 0 ? p.side : counted[0].side;
+      p.side = counted.every(u => u.side === owner || w.ally(u.side, owner)) ? owner : -1;
+    }
+    w.showOwner(p);
+  }
+  const reinforce = w.reinforce.bind(w);
+  w.reinforce = async (side, name, x, y, heading, landed = null, opts = null) => {
+    if (landed || opts?.cargo) return reinforce(side, name, x, y, heading, landed, opts);
+    const record = book.waiting.find(r => r.side === side && r.type.name.toUpperCase() === name.toUpperCase());
+    if (record) book.waiting.splice(book.waiting.indexOf(record), 1);
+    book.pending++;
+    try {
+      const made = await reinforce(side, name, x, y, heading);
+      if (record) {
+        if (made && made.pending) {
+          book.transports.set(made, record.gid);
+        } else remember(book, record.gid, made);
+      }
+      return made;
+    } finally {
+      book.pending--;
+    }
+  };
+  w.onTransportOut = (transport, squad) => {
+    const id = book.transports.get(transport);
+    if (id !== undefined) {
+      remember(book, id, squad);
+      book.transports.delete(transport);
+    }
+  };
+  w.garrisonPlanet = book.planetType;
+  await tickGarrisons(w, true);
+  return book;
+}
+
+export function restoreSheltered(w, book, cb, saved) {
+  const types = new Map([...(cb.defender?.units || []), ...(cb.attacker?.units || [])].map(r => [r.gid, db.type(r.type)])),
+    was = book.contained || new Map(),
+    now = new Map(saved.filter(([, home]) => home && !home.dead)),
+    stale = new Set([...was].filter(([gid, home]) => now.get(gid) !== home).map(([, home]) => home));
+  w.dropCarried?.(stale);
+  for (const [gid, home] of now) {
+    const t = types.get(gid);
+    if (t && (was.get(gid) !== home || stale.has(home))) w.carryBonuses?.(t, home);
+  }
+  book.contained = now;
+}
+
+export function invasionStructureDeath(w, book, u) {
+  const id = book.replacements.get(u);
+  if (id !== undefined && !w.units.some(other => other !== u && !other.dead && other.type === u.type && w.ally(other.side, u.side)))
+    book.lostStructures.add(id);
+}
+
+export function invasionWinner(w, book, cb) {
+  if (book.pending || w.garrisonBusy) return null;
+  const present = side =>
+    w.squads.some(
+      q => q.side === side && !q.native && !q.craft && (q.forming || q.arriving || q.members.some(u => !u.dead && relevant(u.type)))
+    ) || w.transports.some(t => t.side === side && t.stage === 'land' && !t.craft.dead);
+  if (!present(cb.attacker.side)) return cb.defender.side;
+  if (!present(cb.defender.side)) return cb.attacker.side;
+  if (
+    db.constants.bool('Land_Base_Destruction_Forces_Retreat') &&
+    cb.defender.structures.length &&
+    !w.units.some(
+      u =>
+        !u.dead &&
+        u.side === cb.defender.side &&
+        u.type.list('LandBehavior').includes('DUMMY_LAND_BASE_LEVEL_COMPONENT') &&
+        relevant(u.type)
+    )
+  )
+    return cb.attacker.side;
+  return null;
+}
+
+export function consolidatedCompanies(records, companies, untouched = new Set(), side = undefined) {
+  const groups = new Map(),
+    spotted = new Map(),
+    ids = [];
+  for (const record of records) {
+    const type = db.type(record.type);
+    if (!type) continue;
+    const nominal = Math.max(1, type.list('Company_Units').length);
+    const squads = companies.get(record.gid) || [];
+    const count = untouched.has(record.gid)
+      ? nominal
+      : squads.reduce(
+          (n, q) => n + q.members.filter(u => (!u.dead || u.retreated) && !(side !== undefined && u.side !== side)).length,
+          0
+        );
+    const spotter = db.type(type.str('Ignore_For_Reoptimization').trim());
+    if (spotter) {
+      const key = s => String(s).toUpperCase(),
+        size = type.list('Company_Units').filter(n => key(n) !== key(spotter.name)).length,
+        alive = untouched.has(record.gid)
+          ? size
+          : squads.reduce(
+              (n, q) =>
+                n +
+                q.members.filter(u => (!u.dead || u.retreated) && !(side !== undefined && u.side !== side) && key(u.type?.name) !== key(spotter.name))
+                  .length,
+              0
+            );
+      if (!spotted.has(type)) spotted.set(type, { size, rows: [] });
+      spotted.get(type).rows.push({ gid: record.gid, count: alive });
+      continue;
+    }
+    if (!type.bool('Is_Homogeneous', true)) {
+      if (count > 0) ids.push(record.gid);
+      continue;
+    }
+    if (!groups.has(type)) groups.set(type, { nominal, count: 0, records: [] });
+    const group = groups.get(type);
+    group.count += count;
+    group.records.push(record);
+  }
+  const threshold = db.constants.num('Transport_Refill_Threshold', 0.5);
+  for (const { size, rows } of spotted.values()) {
+    const list = rows.slice().reverse();
+    for (let i = 0; i < list.length; i++)
+      for (let j = i + 1; j < list.length && list[i].count >= 1 && list[i].count < size; ) {
+        if (list[j].count > 0 && list[j].count < size) {
+          list[i].count++;
+          list[j].count--;
+        } else j++;
+      }
+    for (const r of list) if (r.count > 0 && size > 0 && r.count / size >= threshold) ids.push(r.gid);
+  }
+  for (const group of groups.values()) {
+    let left = group.count;
+    for (const record of group.records) {
+      const count = Math.min(group.nominal, left);
+      left -= count;
+      if (count > 0 && count / group.nominal >= threshold) ids.push(record.gid);
+    }
+  }
+  return ids;
+}
+
+export function landInvasionResult(w, book, cb, winnerSide) {
+  const untouched = new Set([...book.absent, ...book.waiting.map(u => u.gid)]);
+  for (const [t, id] of book.transports) if (t.stage === 'land' && !t.craft.dead) untouched.add(id);
+  for (const [id, home] of book.contained || []) if (!home.dead) untouched.add(id);
+  const ids = [
+    ...consolidatedCompanies(cb.attacker.units, book.companies, untouched, cb.attacker.side),
+    ...consolidatedCompanies(cb.defender.units, book.companies, untouched, cb.defender.side)
+  ];
+  for (const id of book.absent) if (id.startsWith('s:')) ids.push(id);
+  for (const [id, objects] of book.structures)
+    if (
+      book.proxyStructures.has(id)
+        ? !book.lostStructures.has(id)
+        : objects.some(u => !u.dead && (u.side === undefined || u.side === cb.defender.side))
+    )
+      ids.push(id);
+  return {
+    mode: 'land',
+    planet: cb.planet,
+    sides: cb.sides,
+    winner: winnerSide === cb.attacker.side ? 'attacker' : 'defender',
+    alive: ids.filter(
+      id =>
+        !book.companies.get(id)?.some(q => w.parentModeDeaths?.has(q)) &&
+        !book.structures.get(id)?.some(u => w.parentModeDeaths?.has(u.squad || u))
+    ),
+    participants: cb.attacker.units.map(u => u.gid),
+    tacticalStructures: [...new Set([...(book.records || []), ...(book.persistent?.values() || [])])]
+      .filter(p => !p.unit || (!p.unit.dead && p.site?.structure === p.unit))
+      .map(({ type, owner, position }) => ({ type, owner, position: position.slice() }))
+  };
+}
